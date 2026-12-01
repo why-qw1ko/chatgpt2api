@@ -66,6 +66,7 @@
         @toggle-enabled="emit('toggle-enabled', item)"
         @sync-account="emit('sync-account', item)"
         @refresh-access-token="emit('refresh-access-token', item)"
+        @reauthorize="emit('reauthorize', item)"
         @remove="emit('remove', item)"
       />
     </td>
@@ -113,6 +114,7 @@ const emit = defineEmits<{
   (e: 'toggle-enabled', item: Account): void
   (e: 'sync-account', item: Account): void
   (e: 'refresh-access-token', item: Account): void
+  (e: 'reauthorize', item: Account): void
   (e: 'remove', item: Account): void
 }>()
 </script>

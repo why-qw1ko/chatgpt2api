@@ -495,7 +495,7 @@ def count_text_tokens(text: str, model: str) -> int:
 
 
 def format_image_result(
-    items: list[dict[str, Any]],
+    items: Iterable[dict[str, Any]],
     prompt: str,
     response_format: str,
     base_url: str | None = None,
@@ -1691,10 +1691,10 @@ def _image_result_output_from_urls(
         total,
         path=path,
     )
-    image_items = [
+    image_items = (
         {"b64_json": base64.b64encode(image_data).decode("ascii")}
         for image_data in downloaded_images
-    ]
+    )
     formatted = format_image_result(
         image_items,
         request.prompt,
@@ -1704,7 +1704,7 @@ def _image_result_output_from_urls(
         requested_size=request.size,
         deadline_monotonic=request.deadline_monotonic or None,
         owner_id=request.owner_id,
-        max_results=1 if request.image_quota is not None and request.image_quota.capped else None,
+        max_results=1,
     )
     data = formatted["data"]
     if not data:
@@ -2012,21 +2012,26 @@ def stream_image_outputs(
     )
 
 def _codex_response_images(value: Any) -> list[str]:
-    if isinstance(value, dict):
-        if value.get("type") == "image_generation_call" and isinstance(value.get("result"), str):
-            result = value["result"].strip()
-            if result:
-                return [result.split(",", 1)[1] if result.startswith("data:image/") else result]
-        images: list[str] = []
-        for item in value.values():
-            images.extend(_codex_response_images(item))
-        return images
-    if isinstance(value, list):
-        images: list[str] = []
-        for item in value:
-            images.extend(_codex_response_images(item))
-        return images
-    return []
+    images: dict[str, None] = {}
+
+    def collect(node: Any) -> None:
+        if isinstance(node, dict):
+            result = node.get("result")
+            if node.get("type") == "image_generation_call" and isinstance(result, str):
+                result = result.strip()
+                if result.startswith("data:image/"):
+                    result = result.partition(",")[2].strip()
+                if result:
+                    images[result] = None
+                    return
+            for item in node.values():
+                collect(item)
+        elif isinstance(node, list):
+            for item in node:
+                collect(item)
+
+    collect(value)
+    return list(images)
 
 
 def stream_codex_image_outputs(
@@ -2087,7 +2092,7 @@ def stream_codex_image_outputs(
             failure=image_failure("no_image_generated"),
         )
     formatted = format_image_result(
-        [{"b64_json": item, "revised_prompt": request.prompt} for item in images],
+        ({"b64_json": item} for item in images),
         request.prompt,
         request.response_format,
         request.base_url,
@@ -2095,7 +2100,7 @@ def stream_codex_image_outputs(
         requested_size=request.size,
         deadline_monotonic=request.deadline_monotonic or None,
         owner_id=request.owner_id,
-        max_results=1 if request.image_quota is not None and request.image_quota.capped else None,
+        max_results=1,
     )
     data = formatted["data"]
     if data:

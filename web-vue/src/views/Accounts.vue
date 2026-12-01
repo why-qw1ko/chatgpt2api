@@ -1,15 +1,43 @@
 <template>
   <div
     class="accounts-page relative"
-    :class="{ 'flex min-h-0 flex-1 flex-col': isWorkspaceLayout }"
+    :class="{
+      'flex min-h-0 flex-1 flex-col': scrollAccountList,
+      'min-h-0 flex-1 overflow-y-auto': isWorkspaceLayout && !scrollAccountList,
+    }"
   >
     <PagePanel
       class="accounts-panel flex flex-col gap-5"
-      :class="{ 'min-h-0 flex-1': isWorkspaceLayout }"
+      :class="{ 'min-h-0 flex-1': scrollAccountList }"
     >
       <PanelHeader page title="账号管理">
         <template #copy><p class="mt-1 text-xs text-muted-foreground">管理账号、分组与可用额度。</p></template>
       </PanelHeader>
+      <section v-if="quotaOverview" class="account-quota-overview" aria-label="图片额度概览">
+        <div>
+          <h2 class="ui-section-title">图片额度</h2>
+          <p class="mt-1 text-xs text-muted-foreground">当前筛选 · {{ accountListTotal }} 个账号</p>
+        </div>
+        <dl class="grid grid-cols-2 gap-3">
+          <div v-for="metric in quotaMetrics" :key="metric.label" class="min-w-0">
+            <dt class="text-xs text-muted-foreground">{{ metric.label }}</dt>
+            <dd class="mt-1 break-words font-semibold tabular-nums text-foreground" :class="metric.valueClass">{{ metric.value }}</dd>
+          </div>
+        </dl>
+        <div class="min-w-0 space-y-2">
+          <div v-if="accountListTotal" class="flex h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+            <span v-for="item in quotaSegments" :key="item.key" :class="item.color" :style="{ width: (100 * item.count / accountListTotal) + '%' }" />
+          </div>
+          <dl class="grid grid-cols-2 gap-x-3 gap-y-2 sm:grid-cols-4">
+            <div v-for="item in quotaSegments" :key="item.key" class="flex min-w-0 items-center justify-between gap-1">
+              <dt class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span class="h-2 w-2 shrink-0 rounded-full" :class="item.color" aria-hidden="true" />{{ item.label }}
+              </dt>
+              <dd class="text-xs font-semibold tabular-nums text-foreground">{{ item.count }}</dd>
+            </div>
+          </dl>
+        </div>
+      </section>
       <div class="accounts-toolbar">
         <div class="accounts-toolbar-row accounts-toolbar-row-main">
           <FilterToolbar class="accounts-toolbar-filters" :bordered="false">
@@ -122,7 +150,7 @@
 
       <TableShell
         v-else-if="viewMode === 'list'"
-        :scroll-mode="isWorkspaceLayout ? 'contained' : 'page'"
+        :scroll-mode="scrollAccountList ? 'contained' : 'page'"
         sticky-header
         unframed
         :loading="loading && visibleAccounts.length === 0"
@@ -130,7 +158,7 @@
         loading-description="读取账号列表、分组和分页状态。"
         :show-empty="!loading && visibleAccounts.length === 0"
         :empty-colspan="10"
-        :scroll-class="isWorkspaceLayout ? 'max-h-none' : ''"
+        :scroll-class="scrollAccountList ? 'max-h-none' : ''"
         table-class="min-w-[980px] w-full"
         head-class="tracking-[0.16em]"
       >
@@ -179,6 +207,7 @@
               @toggle-enabled="toggleEnabled"
               @sync-account="syncAccount"
               @refresh-access-token="refreshAccessToken"
+              @reauthorize="openOAuthReauthorization"
               @remove="removeAccount"
             />
       </TableShell>
@@ -186,7 +215,7 @@
       <div
         v-else
         class="accounts-card-results motion-stagger scrollbar-slim grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
-        :class="isWorkspaceLayout ? 'accounts-card-results--contained min-h-0 flex-1 overflow-y-auto' : ''"
+        :class="scrollAccountList ? 'accounts-card-results--contained min-h-0 flex-1 overflow-y-auto' : ''"
       >
         <div v-if="!loading && visibleAccounts.length === 0" class="col-span-full">
           <EmptyState
@@ -213,6 +242,7 @@
           @toggle-enabled="toggleEnabled"
           @sync-account="syncAccount"
           @refresh-access-token="refreshAccessToken"
+          @reauthorize="openOAuthReauthorization"
           @remove="removeAccount"
         />
       </div>
@@ -574,13 +604,17 @@
 
     <ModalShell
       :open="showImportModal"
-      aria-label="导入账号"
+      :aria-label="oauthTarget ? '重新授权账号' : '导入账号'"
+      :max-width="oauthTarget ? '38rem' : undefined"
       :z-index="120"
+      :close-on-escape="!importModalBusy"
+      scrollable
+      @close="closeImportModal"
     >
-            <ModalHeader title="导入账号" :close-disabled="importModalBusy" compact @close="closeImportModal" />
+            <ModalHeader :title="oauthTarget ? '重新授权账号' : '导入账号'" :close-disabled="importModalBusy" compact @close="closeImportModal" />
 
-            <div class="grid grid-cols-1 gap-0 md:grid-cols-[15rem_1fr]">
-              <div class="flex flex-col border-b border-border bg-muted/20 p-3 md:border-b-0 md:border-r">
+            <div class="grid grid-cols-1" :class="{ 'md:grid-cols-[15rem_1fr]': !oauthTarget }">
+              <div v-if="!oauthTarget" class="flex flex-col border-b border-border bg-muted/20 p-3 md:border-b-0 md:border-r">
                 <div class="space-y-1">
                   <button
                     v-for="option in importModeOptions"
@@ -603,14 +637,25 @@
                 />
               </div>
 
-              <div class="min-h-[clamp(26rem,55vh,42rem)] p-4">
-                <div v-if="importMode === 'oauth_login'" class="space-y-3">
+              <div class="min-w-0 p-4" :class="{ 'min-h-[clamp(26rem,55vh,42rem)]': !oauthTarget }">
+                <div v-if="importMode === 'oauth_login'" class="space-y-4">
+                  <div v-if="oauthTarget" class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/20 p-4">
+                    <div class="min-w-0">
+                      <p class="text-xs text-muted-foreground">目标账号</p>
+                      <p class="mt-1 break-all text-sm font-semibold text-foreground">{{ oauthTarget.display_name }}</p>
+                    </div>
+                    <StateBadge tone="info">{{ oauthTarget.source_plan_label }}</StateBadge>
+                  </div>
                   <ImportModePanel
+                    v-else
                     title="OAuth 登录已有账号"
-                    description="用浏览器登录 ChatGPT，回填 callback URL 后保存 RT，用于 AT 临期自动续期。"
+                    description="在浏览器登录 ChatGPT 并授权，将账号导入为 Codex 来源。"
                   />
-                  <div class="grid grid-cols-1 gap-3">
-                    <label class="block text-xs">
+                  <div v-if="oauthSuccess" class="rounded-xl bg-[hsl(var(--tone-success-bg))] p-4 text-sm text-tone-success" role="status">
+                    授权已更新。分组、代理和使用记录仍保留在原账号中。
+                  </div>
+                  <div v-else class="space-y-4">
+                    <label v-if="!oauthTarget" class="block text-xs">
                       <span class="ui-field-label">账号邮箱（可选）</span>
                       <Input
                         :model-value="oauthEmailHint"
@@ -622,31 +667,40 @@
                       />
                     </label>
 
-                    <div class="flex flex-wrap gap-2">
-                      <Button size="xs" variant="primary" :disabled="importBusy" @click="startOAuthLogin">
-                        {{ oauthAuthorizeUrl ? '重新生成授权链接' : '生成并打开授权页面' }}
-                      </Button>
-                      <Button v-if="oauthAuthorizeUrl" size="xs" variant="outline" :disabled="importBusy" @click="openOAuthAuthorizeUrl">
-                        打开授权页面
-                      </Button>
-                      <Button v-if="oauthAuthorizeUrl" size="xs" variant="outline" :disabled="importBusy" @click="copyOAuthAuthorizeUrl">
-                        复制授权链接
-                      </Button>
+                    <div class="space-y-3 rounded-xl border border-border p-4">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <p class="ui-section-title">浏览器授权</p>
+                        <span v-if="oauthAuthorizeUrl" class="text-xs tabular-nums" :class="oauthSeconds ? 'text-muted-foreground' : 'text-tone-warning'">
+                          {{ oauthSeconds ? `剩余 ${oauthCountdown}` : '授权链接已过期' }}
+                        </span>
+                      </div>
+                      <p v-if="oauthTarget" class="text-xs text-muted-foreground">请登录同一个 ChatGPT 账号，并选择原来的工作区。</p>
+                      <div class="flex flex-wrap gap-2">
+                        <Button v-if="oauthAuthorizeUrl" size="sm" variant="primary" :disabled="importBusy || !oauthSeconds" @click="openOAuthAuthorizeUrl">
+                          打开授权页面
+                        </Button>
+                        <Button v-if="oauthAuthorizeUrl" size="sm" variant="outline" :disabled="importBusy || !oauthSeconds" @click="copyOAuthAuthorizeUrl">
+                          复制授权链接
+                        </Button>
+                        <Button size="sm" :variant="oauthAuthorizeUrl ? 'outline' : 'primary'" :disabled="importBusy" @click="startOAuthLogin">
+                          {{ oauthAuthorizeUrl ? '重新生成授权链接' : importBusy ? '生成中…' : '生成授权链接' }}
+                        </Button>
+                      </div>
                     </div>
 
                     <SurfaceBox v-if="oauthAuthorizeUrl" tone="muted" density="compact" wrap>
-                      授权链接已生成。登录完成后，把浏览器最终跳转到的 callback URL 粘贴到下方。
-                      <span v-if="oauthRedirectUriPrefix">目标地址：{{ oauthRedirectUriPrefix }}</span>
+                      登录后复制地址栏里的完整地址。回调页即使无法打开，也可以用地址完成授权。
+                      <span v-if="oauthRedirectUriPrefix" class="break-all">{{ oauthRedirectUriPrefix }}</span>
                     </SurfaceBox>
 
                     <label class="block text-xs">
-                      <span class="ui-field-label">Callback URL / Code</span>
+                      <span class="ui-field-label">{{ oauthTarget ? '完整回调地址' : '回调地址或授权码' }}</span>
                       <textarea
                         v-model.trim="oauthCallbackText"
-                        rows="5"
+                        rows="3"
                         class="ui-textarea-sm font-mono"
-                        placeholder="粘贴完整 callback URL，或只粘贴 code"
-                        :disabled="importBusy || !oauthSessionId"
+                        placeholder="粘贴包含 code 和 state 的完整地址"
+                        :disabled="importBusy || !oauthSessionId || !oauthSeconds"
                       ></textarea>
                     </label>
 
@@ -654,13 +708,16 @@
                       <Button
                         size="xs"
                         variant="primary"
-                        :disabled="importBusy || !oauthSessionId || !oauthCallbackText.trim()"
+                        :disabled="importBusy || !oauthSessionId || !oauthSeconds || !oauthCallbackText.trim()"
                         @click="finishOAuthLogin"
                       >
-                        {{ importBusy ? '导入中...' : '完成导入' }}
+                        {{ importBusy && oauthAuthorizeUrl ? '处理中…' : oauthTarget ? '确认并更新凭据' : '完成导入' }}
                       </Button>
                     </div>
                   </div>
+                  <p v-if="oauthError" class="break-words rounded-xl bg-[hsl(var(--tone-error-bg))] p-3 text-sm text-tone-error" role="alert">
+                    {{ oauthError }}
+                  </p>
                 </div>
 
                 <div v-else-if="importMode === 'access_token'" class="space-y-3">
@@ -777,7 +834,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Button, Checkbox, EmptyState, GroupedSelectMenu, Input, TableShell, ViewModeSwitch } from '@/components/ui'
 import FilterToolbar from '@/components/ai/FilterToolbar.vue'
 import FloatingActionMenu from '@/components/ai/FloatingActionMenu.vue'
@@ -810,9 +867,31 @@ import {
   accountProxyText,
   accountStatusDetailText as buildAccountStatusDetailText,
   buildAccountGroupRows,
+  formatAccountDate,
 } from './accounts/viewUtils'
 
 defineOptions({ name: 'Accounts' })
+
+const quotaMetrics = computed(() => {
+  const overview = quotaOverview.value
+  const hasFiniteQuota = overview && (overview.counts.available || overview.counts.exhausted)
+  return [
+    { label: '已知剩余', value: hasFiniteQuota ? overview.known_remaining.toLocaleString('zh-CN') : '—', valueClass: 'text-xl' },
+    { label: '最早恢复时间', value: overview?.next_reset_at ? formatAccountDate(overview.next_reset_at) : '—', valueClass: 'text-sm' },
+  ]
+})
+const quotaSegments = computed(() => ([
+  { key: 'available', label: '有剩余', color: 'bg-[hsl(var(--tone-success-strong))]' },
+  { key: 'unlimited', label: '无限', color: 'bg-primary' },
+  { key: 'exhausted', label: '已用完', color: 'bg-[hsl(var(--tone-warning-strong))]' },
+  { key: 'unknown', label: '未知', color: 'bg-muted-foreground/40' },
+] as const).map(item => ({ ...item, count: quotaOverview.value?.counts[item.key] ?? 0 })))
+const oauthCountdown = computed(() => {
+  const minutes = Math.floor(oauthSeconds.value / 60)
+  const seconds = oauthSeconds.value % 60
+  return `${minutes}:${String(seconds).padStart(2, '0')}`
+})
+
 
 const RemoteAccountImportPanel = defineAsyncComponent(() => import('@/components/ai/RemoteAccountImportPanel.vue'))
 
@@ -840,6 +919,7 @@ const {
   accounts,
   accountListTotal,
   accountAllTotal,
+  quotaOverview,
   selectedCount,
   allVisibleSelected,
   someVisibleSelected,
@@ -863,6 +943,11 @@ const {
   oauthSessionId,
   oauthAuthorizeUrl,
   oauthRedirectUriPrefix,
+  oauthTarget,
+  oauthError,
+  oauthSuccess,
+  oauthSeconds,
+  openOAuthReauthorization,
   manualTokenText,
   sessionJsonText,
   accountGroups,
@@ -954,6 +1039,14 @@ const {
 } = useAccountsPage()
 
 const { listLayoutMode, isWorkspaceLayout } = useListLayoutPreference()
+const accountListViewport = window.matchMedia('(min-width: 1024px) and (min-height: 720px)')
+const hasRoomForContainedAccounts = ref(accountListViewport.matches)
+const scrollAccountList = computed(() => isWorkspaceLayout.value && hasRoomForContainedAccounts.value)
+function updateAccountListViewport(event: MediaQueryListEvent) {
+  hasRoomForContainedAccounts.value = event.matches
+}
+onMounted(() => accountListViewport.addEventListener('change', updateAccountListViewport))
+onBeforeUnmount(() => accountListViewport.removeEventListener('change', updateAccountListViewport))
 
 watch(
   [showModal, showImportModal, showAccountGroupsModal, showAccountTestModal],
@@ -1045,6 +1138,23 @@ async function handleAccountFileChange(event: Event) {
 </script>
 
 <style scoped>
+.account-quota-overview {
+  display: grid;
+  gap: 12px;
+  padding: 12px 16px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--muted) / 0.2);
+}
+
+@media (min-width: 1120px) {
+  .account-quota-overview {
+    grid-template-columns: minmax(7rem, 1fr) minmax(13rem, 2fr) minmax(18rem, 3fr);
+    align-items: center;
+    gap: 16px;
+  }
+}
+
 .accounts-toolbar {
   display: flex;
   flex-direction: column;

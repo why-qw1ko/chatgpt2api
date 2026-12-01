@@ -81,15 +81,18 @@ tables retain semantic HTML row slots and a single internal scroll container.
 
 - Initial load, background refresh with a retained snapshot, true empty state,
   and error state are distinct. Accounts and Proxy expose query errors inline
-  even when background-refresh toasts are suppressed. Proxy bounds its group
-  table height in contained-scroll mode.
+  even when background-refresh toasts are suppressed. The Accounts overview
+  renders the filtered quota snapshot from the same response as the list.
+  Proxy bounds its group table height in contained-scroll mode and keeps
+  default and fallback egress diagnostics tied to the tested configuration.
 - Entering a page may fetch immediately; refresh timers have one owner and are
   disposed with that owner.
 - Closing an overlay returns focus according to the shared overlay contract and
   clears trigger states; pages do not add a competing focus lifecycle.
 - A container that owns scrolling must have a bounded size in fixed-layout mode.
   In natural-height mode, document scrolling is the owner and nested regions do
-  not claim the same axis.
+  not claim the same axis. The Gallery workspace scrolls the image grid on
+  larger viewports and the whole Gallery on narrower or shorter viewports.
 - New Studio conversations return the object stored in the reactive collection,
   so the first asynchronous reply updates the same object rendered by the view.
 - Studio waits for initial history restoration before sending in an existing

@@ -2,6 +2,7 @@ import { computed, ref, toRef } from 'vue'
 import { accountsApi } from '@/api/accounts'
 import type {
   Account,
+  AccountQuotaOverview,
 } from '@/api/accounts'
 import { usePageRuntime } from '@/composables/usePageRuntime'
 import { usePagedQuery } from '@/composables/usePageQuery'
@@ -41,7 +42,9 @@ export function useAccountsPage() {
   const pageSize = ref(DEFAULT_PAGE_SIZE)
   const accounts = ref<Account[]>([])
   const accountAllTotal = ref(0)
-  const viewMode = ref<AccountsViewMode>('list')
+  const quotaOverview = ref<AccountQuotaOverview | null>(null)
+  const narrowViewport = typeof window !== 'undefined' && window.matchMedia('(max-width: 640px)').matches
+  const viewMode = ref<AccountsViewMode>(narrowViewport ? 'cards' : 'list')
   const bulkProgress = useAccountBulkProgressRuntime()
   const toast = useToast()
   const pageRuntime = usePageRuntime('accounts')
@@ -68,6 +71,7 @@ export function useAccountsPage() {
     resolveTotal: (res) => res.total ?? res.accounts?.length ?? 0,
     apply: (res) => {
       accountAllTotal.value = Number(res.all_total ?? 0)
+      quotaOverview.value = res.quota_overview ?? null
       accounts.value = res.accounts || []
       accountSelection.pruneToCurrentAccounts()
     },
@@ -378,7 +382,10 @@ export function useAccountsPage() {
   pageRuntime.onShow(() => {
     void resumeRemoteImportTracking()
   })
-  pageRuntime.onDeactivate(stopRemoteImportTracking)
+  pageRuntime.onDeactivate(() => {
+    stopRemoteImportTracking()
+    if (showImportModal.value && importMode.value === 'oauth_login') void closeImportModal()
+  })
   pageRuntime.onHide(stopRemoteImportTracking)
   const setViewMode = pageLifecycle.setViewMode
 
@@ -406,6 +413,7 @@ export function useAccountsPage() {
     accounts,
     accountListTotal,
     accountAllTotal,
+    quotaOverview,
     selectedCount,
     allVisibleSelected,
     someVisibleSelected,
@@ -429,6 +437,11 @@ export function useAccountsPage() {
     oauthSessionId,
     oauthAuthorizeUrl,
     oauthRedirectUriPrefix,
+    oauthTarget: accountImport.oauthTarget,
+    oauthError: accountImport.oauthError,
+    oauthSuccess: accountImport.oauthSuccess,
+    oauthSeconds: accountImport.oauthSeconds,
+    openOAuthReauthorization: accountImport.openOAuthReauthorization,
     manualTokenText,
     sessionJsonText,
     accountGroups,

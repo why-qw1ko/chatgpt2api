@@ -107,16 +107,16 @@ export interface Sub2APIImportGroupBinding {
 }
 
 export const accountImportsApi = {
-  startOAuthLogin: (emailHint = '') =>
-    apiClient.post<{ email_hint: string }, OAuthLoginStartResponse>(
-      '/api/accounts/oauth/start',
-      { email_hint: emailHint },
-    ),
+  startOAuthLogin: (payload: { email_hint: string; account_id?: string; replace_session_id?: string }) =>
+    apiClient.post<typeof payload, OAuthLoginStartResponse>('/api/accounts/oauth/start', payload),
 
-  finishOAuthLogin: (sessionId: string, callback: string, targetGroupId: string | null = null) =>
-    apiClient.post<{ session_id: string; callback: string; target_group_id: string | null }, AccountMutationResponse>(
-      '/api/accounts/oauth/finish',
-      { session_id: sessionId, callback, target_group_id: targetGroupId },
+  finishOAuthLogin: (
+    payload: { session_id: string; callback: string; target_group_id: string | null; account_id?: string },
+  ) => apiClient.post<typeof payload, AccountMutationResponse>('/api/accounts/oauth/finish', payload),
+
+  cancelOAuthLogin: (sessionId: string) =>
+    apiClient.post<{ session_id: string }, { cancelled: boolean }>(
+      '/api/accounts/oauth/cancel', { session_id: sessionId },
     ),
 
   listCPAPools: () =>

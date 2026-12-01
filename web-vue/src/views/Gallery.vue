@@ -538,7 +538,7 @@ pageRuntime.onShow(() => {
 .gallery-page--contained {
   min-height: 0;
   flex: 1 1 auto;
-  overflow: hidden;
+  overflow-y: auto;
 }
 
 .gallery-hero {
@@ -601,21 +601,11 @@ pageRuntime.onShow(() => {
 }
 
 .gallery-results-panel--contained {
-  min-height: 0;
-  flex: 1 1 auto;
+  flex: none;
 }
 
 .gallery-results {
   padding: 16px;
-}
-
-.gallery-results--contained {
-  min-height: 0;
-  max-height: min(36rem, 60dvh);
-  flex: 1 1 auto;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
 }
 
 .gallery-pagination {
@@ -628,12 +618,28 @@ pageRuntime.onShow(() => {
     padding: 20px;
   }
 
-  .gallery-results--contained {
-    max-height: none;
-  }
-
   .gallery-pagination {
     padding-inline: 20px;
+  }
+}
+
+@media (min-width: 1024px) and (min-height: 720px) {
+  .gallery-page--contained {
+    overflow: hidden;
+  }
+
+  .gallery-results-panel--contained {
+    min-height: 0;
+    flex: 1 1 auto;
+  }
+
+  .gallery-results--contained,
+  .gallery-results-panel--contained .gallery-state-block {
+    min-height: 0;
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
   }
 }
 

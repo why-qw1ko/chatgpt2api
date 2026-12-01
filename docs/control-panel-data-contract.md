@@ -41,7 +41,7 @@
 
 `CallOutcome` 的当前值为 `success`、`failed`、`rate_limited`、`text_review`、`partial_success` 和 `unknown`。日志、实时监控和概览读取同一套后端结果投影；它们可以显示不同粒度，但不能各自重新分类。
 
-图片 Call Record 的 `request_meta` 记录请求中的尺寸、质量、张数和返回格式等参数；Responses 的图片工具参数由同一个提取入口读取。这些字段表示请求值，不代表上游实际采用了相应质量或尺寸。`raw_detail.result_images` 按已返回图片保存实际 `width`、`height`，无法识别宽高的图片保留空对象，列表和详情显示“未知”，不以请求尺寸代填。`result_data_count` 记录结果数量。
+图片 Call Record 的 `request_meta` 记录请求中的尺寸、质量、张数和返回格式等参数；Responses 的图片工具参数由同一个提取入口读取。这些字段表示请求值，不代表上游实际采用了相应质量或尺寸。日志摘要和详情保留已知的请求张数，并单独统计实际出图张数。`raw_detail.result_images` 按已返回图片保存实际 `width`、`height`，无法识别宽高的图片保留空对象，列表和详情显示“未知”，不以请求尺寸代填。`result_data_count` 记录结果数量。
 
 日志摘要的 `presentation.request.parameters` 提供请求尺寸、质量和返回格式，`presentation.result.resolution` 提供去重后的实际分辨率。列表的尺寸列只展示实际分辨率，请求参数和每张图片的分辨率在详情中查看。列表不逐条读取详情或图片文件，缺少元数据的历史日志不追溯补充。
 

@@ -37,6 +37,14 @@
       />
     </div>
 
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/20 p-3">
+      <div class="flex items-center gap-2">
+        <span class="text-xs text-muted-foreground">图片额度</span>
+        <QuotaBadge :account="item" />
+      </div>
+      <p v-if="item.quota_reset_at" class="text-xs text-muted-foreground">恢复 {{ accountRestoreText(item) }}</p>
+    </div>
+
     <KeyValueList
       :items="accountDetailItems(item)"
       :columns="2"
@@ -53,6 +61,7 @@
       @toggle-enabled="emit('toggle-enabled', item)"
       @sync-account="emit('sync-account', item)"
       @refresh-access-token="emit('refresh-access-token', item)"
+      @reauthorize="emit('reauthorize', item)"
       @remove="emit('remove', item)"
     />
   </article>
@@ -62,11 +71,13 @@
 import { Checkbox, KeyValueList, MetaChip, StatusDetailPill } from '@/components/ui'
 
 import AccountActionButtons from '@/components/ai/AccountActionButtons.vue'
+import QuotaBadge from '@/components/ai/QuotaBadge.vue'
 import type { Account } from '@/api/accounts'
 import AccountCredentialStatus from './AccountCredentialStatus.vue'
 import {
   accountDetailItems,
   accountPrimaryText,
+  accountRestoreText,
   accountSecondaryText,
   accountSourceText,
   accountSurfaceClass,
@@ -97,6 +108,7 @@ const emit = defineEmits<{
   (e: 'toggle-enabled', item: Account): void
   (e: 'sync-account', item: Account): void
   (e: 'refresh-access-token', item: Account): void
+  (e: 'reauthorize', item: Account): void
   (e: 'remove', item: Account): void
 }>()
 </script>

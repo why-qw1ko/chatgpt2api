@@ -68,10 +68,7 @@
             </div>
           </div>
           <ActionRow class="mt-4" gap="tight">
-            <Button size="xs" variant="outline" :disabled="testingKey === DEFAULT_TEST_KEY || !canTestDefaultProxy" @click="testDefaultProxy">
-              {{ testingKey === DEFAULT_TEST_KEY ? '测试中...' : '测试默认出口' }}
-            </Button>
-            <Button size="xs" variant="outline" :disabled="savingDefaultProxy || testingKey === DEFAULT_TEST_KEY" @click="setDefaultProxyDirect">
+            <Button size="xs" variant="outline" :disabled="savingDefaultProxy || Boolean(testingKey)" @click="setDefaultProxyDirect">
               设为直连
             </Button>
           </ActionRow>
@@ -123,17 +120,36 @@
           </div>
         </FormSection>
 
-        <FormSection density="roomy" surface="background">
-          <p class="text-xs text-muted-foreground">默认出口测试结果</p>
-          <div v-if="defaultTestResult" class="mt-3 space-y-1 text-xs">
-            <p :class="defaultTestResult.ok ? 'text-tone-success' : 'text-tone-error'">
-              {{ defaultTestResult.ok ? '可用' : '不可用' }}
-            </p>
-            <p class="text-muted-foreground">HTTP {{ defaultTestResult.status || '-' }} · {{ defaultTestResult.latency_ms || 0 }}ms</p>
-            <p v-if="defaultTestResult.error" class="break-all text-tone-error">{{ defaultTestResult.error }}</p>
-          </div>
-          <p v-else class="mt-3 text-xs text-muted-foreground">尚未测试</p>
-        </FormSection>
+        <div class="grid content-start gap-3 sm:grid-cols-2 lg:grid-cols-1">
+          <FormSection
+            v-for="card in egressCards"
+            :key="card.slot"
+            :title="card.label"
+            density="roomy"
+            surface="background"
+          >
+            <div class="space-y-3">
+              <p class="break-words text-sm font-semibold text-foreground">{{ card.effective?.label || '读取配置中' }}</p>
+              <div class="flex flex-wrap gap-2 text-xs">
+                <StateBadge v-if="card.effective && !card.effective.available" tone="danger" size="xs">配置不可用</StateBadge>
+                <StateBadge v-else-if="card.effective" size="xs">已保存</StateBadge>
+                <StateBadge v-if="card.draft" tone="warning" size="xs">有未保存修改</StateBadge>
+              </div>
+              <Button
+                size="xs" variant="outline"
+                :loading="testingKey === (card.slot === 'default' ? DEFAULT_TEST_KEY : FALLBACK_TEST_KEY)"
+                :disabled="!card.canTest || Boolean(testingKey) || savingDefaultProxy"
+                @click="testEgress(card.slot)"
+              >
+                {{ card.draft ? '测试当前草稿' : `测试${card.label}` }}
+              </Button>
+              <div v-if="card.result" class="space-y-1 border-t border-border pt-3 text-xs" role="status">
+                <StateBadge :tone="card.result.tone" size="xs">{{ card.result.label }}</StateBadge>
+                <p class="break-words text-muted-foreground">{{ card.result.detail }}</p>
+              </div>
+            </div>
+          </FormSection>
+        </div>
       </div>
     </PagePanel>
 
@@ -402,6 +418,7 @@ import ModalHeader from '@/components/ai/ModalHeader.vue'
 import ModalShell from '@/components/ai/ModalShell.vue'
 import OperationProgressDrawer from '@/components/ai/OperationProgressDrawer.vue'
 import PagePanel from '@/components/ai/PagePanel.vue'
+import StateBadge from '@/components/ai/StateBadge.vue'
 import StateBlock from '@/components/ai/StateBlock.vue'
 import PanelHeader from '@/components/ai/PanelHeader.vue'
 import { usePageVisibilityReload } from '@/composables/usePageQuery'
@@ -411,7 +428,7 @@ import {
   defaultProxyModeOptions,
   fallbackProxyModeOptions,
 } from '@/views/proxy/proxyView'
-import { DEFAULT_TEST_KEY, useProxyDefaultRuntime } from '@/views/proxy/proxyDefaultRuntime'
+import { DEFAULT_TEST_KEY, FALLBACK_TEST_KEY, useProxyDefaultRuntime } from '@/views/proxy/proxyDefaultRuntime'
 import {
   FORM_TEST_KEY,
   cleanProxyGroupDraftId,
@@ -473,11 +490,9 @@ const defaultCustomProxyInput = proxyDefaultRuntime.defaultCustomProxyInput
 const fallbackProxyMode = proxyDefaultRuntime.fallbackProxyMode
 const selectedFallbackProxyGroupId = proxyDefaultRuntime.selectedFallbackProxyGroupId
 const fallbackCustomProxyInput = proxyDefaultRuntime.fallbackCustomProxyInput
-const defaultTestResult = proxyDefaultRuntime.defaultTestResult
+const egressCards = proxyDefaultRuntime.egressCards
 const defaultProxyGroupOptions = proxyDefaultRuntime.defaultProxyGroupOptions
 const fallbackProxyGroupOptions = proxyDefaultRuntime.fallbackProxyGroupOptions
-const effectiveDefault = proxyDefaultRuntime.effectiveDefault
-const canTestDefaultProxy = proxyDefaultRuntime.canTestDefaultProxy
 const isDefaultProxyDirty = proxyDefaultRuntime.isDefaultProxyDirty
 const setDefaultProxyMode = proxyDefaultRuntime.setDefaultProxyMode
 const setFallbackProxyMode = proxyDefaultRuntime.setFallbackProxyMode
@@ -488,7 +503,7 @@ const setFallbackCustomProxyInput = proxyDefaultRuntime.setFallbackCustomProxyIn
 const loadData = proxyDefaultRuntime.loadData
 const saveDefaultProxy = proxyDefaultRuntime.saveDefaultProxy
 const setDefaultProxyDirect = proxyDefaultRuntime.setDefaultProxyDirect
-const testDefaultProxy = proxyDefaultRuntime.testDefaultProxy
+const testEgress = proxyDefaultRuntime.testEgress
 
 function deactivateProxyView() {
   proxyDefaultRuntime.invalidate()

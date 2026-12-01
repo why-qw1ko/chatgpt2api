@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import Any, Callable, Iterable, Literal
 
 from services.account_credentials import project_upstream_credential_availability
+from services.openai_oauth import codex_credential_identity
 from services.proxy_management_service import project_proxy_assignment
 from utils.diagnostics import sanitize_diagnostic_text
 
@@ -231,6 +232,45 @@ def _proxy(account: dict[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
+def can_reauthorize_codex_account(account: dict[str, Any]) -> bool:
+    return _source(account)[0] == "codex" and codex_credential_identity(
+        _text(account.get("access_token")), _text(account.get("id_token")),
+    ) is not None
+
+
+def _image_quota(account: dict[str, Any], unlimited: bool) -> tuple[str, str, int, int | None]:
+    remaining = max(0, int(account.get("quota") or 0))
+    reset_at = _timestamp_seconds(account.get("restore_at"))
+    if unlimited:
+        return "unlimited", "无限", remaining, reset_at
+    if account.get("image_quota_unknown"):
+        return "unknown", "未知", remaining, reset_at
+    return ("available" if remaining > 0 else "exhausted"), str(remaining), remaining, reset_at
+
+
+def account_quota_overview(
+    accounts: Iterable[dict[str, Any]],
+    *,
+    is_unlimited: Callable[[dict[str, Any]], bool],
+) -> dict[str, Any]:
+    counts = dict.fromkeys(("available", "unlimited", "exhausted", "unknown"), 0)
+    known_remaining = 0
+    next_reset_at = None
+    now = datetime.now(timezone.utc).timestamp()
+    for account in accounts:
+        state, _label, remaining, reset_at = _image_quota(account, is_unlimited(account))
+        counts[state] += 1
+        if state == "available":
+            known_remaining += remaining
+        if state == "exhausted" and reset_at is not None and reset_at > now:
+            next_reset_at = reset_at if next_reset_at is None else min(next_reset_at, reset_at)
+    return {
+        "counts": counts,
+        "known_remaining": known_remaining,
+        "next_reset_at": next_reset_at,
+    }
+
+
 def account_row(
     account: dict[str, Any],
     *,
@@ -249,20 +289,7 @@ def account_row(
     plan, plan_label = _plan(account)
     source, source_label = _source(account)
     proxy, proxy_mode, proxy_group_id, proxy_label = _proxy(account)
-    quota_unknown = bool(account.get("image_quota_unknown"))
-    quota_remaining = max(0, int(account.get("quota") or 0))
-    if unlimited_quota:
-        quota_state = "unlimited"
-        quota_label = "无限"
-    elif quota_unknown:
-        quota_state = "unknown"
-        quota_label = "未知"
-    elif quota_remaining <= 0:
-        quota_state = "exhausted"
-        quota_label = "0"
-    else:
-        quota_state = "available"
-        quota_label = str(quota_remaining)
+    quota_state, quota_label, quota_remaining, quota_reset_at = _image_quota(account, unlimited_quota)
 
     email = _text(account.get("email"))
     user_id = _text(account.get("user_id"))
@@ -291,11 +318,12 @@ def account_row(
         "available": bool(available),
         **credential_lifecycle,
         "quota_remaining": quota_remaining,
-        "quota_unknown": quota_unknown,
+        "can_reauthorize": can_reauthorize_codex_account(account),
+        "quota_unknown": bool(account.get("image_quota_unknown")),
         "quota_unlimited": bool(unlimited_quota),
         "quota_state": quota_state,
         "quota_label": quota_label,
-        "quota_reset_at": _timestamp_seconds(account.get("restore_at")),
+        "quota_reset_at": quota_reset_at,
         "group_id": _text(account.get("group_id")),
         "group_name": group_name,
         "proxy": proxy,

@@ -143,6 +143,9 @@ export const proxyApi = {
   test: (url: string) =>
     apiClient.post<{ url: string }, { result: ProxyTestResult }>('/api/proxy/test', { url }),
 
+  testDirect: () =>
+    apiClient.post<{ direct: boolean }, { result: ProxyTestResult }>('/api/proxy/test', { direct: true }),
+
   getView: () =>
     apiClient.get<never, ProxyView>('/api/proxy/view'),
 

@@ -10,6 +10,8 @@ requirements.
 
 | Reference | Use it for | Do not infer from it |
 | --- | --- | --- |
+| [`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) | Codex OAuth client parameters, loopback redirect, token exchange, and refresh failure codes | That its callback listener or credential file storage applies here |
+| [`seakee/CPA-Manager-Plus`](https://github.com/seakee/CPA-Manager-Plus) | Browser authorization entry point and the manual callback fallback for remote servers | That the console requires a separate CLIProxyAPI management service |
 | [`basketikun/chatgpt2api`](https://github.com/basketikun/chatgpt2api) | Upstream ChatGPT Web protocol behavior, project ancestry, and deployment comparison | That a route, option, storage layout, or failure behavior still exists locally |
 | [`basketikun/infinite-canvas`](https://github.com/basketikun/infinite-canvas) | Concise contributor guidance, documentation indexing, and explicit separation of implementation from pending verification | That its product boundaries, frontend architecture, task lifecycle, or release process applies here |
 | [`colbymchenry/codegraph`](https://github.com/colbymchenry/codegraph) | Symbol lookup, caller/callee discovery, route indexing, and change-impact exploration | That a generated edge establishes domain ownership or that every dynamic dependency was found |

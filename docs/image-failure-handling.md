@@ -6,6 +6,8 @@
 
 `services/image_failure.py` 中的 `ImageFailure` 是图片执行期间的统一分类对象。它携带失败码、作用域、能力、是否可重试、HTTP 状态、错误类型、原始诊断和对外文案。执行、账号处理和 API 响应使用当前分类结果；调用日志、实时监控和历史尝试则消费其持久化的结构化失败字段，并为旧记录做兼容投影。任何一层都不应再按错误文本重新分类。
 
+每个生成槽位最多保存和返回一张结果图。Studio 的继续等待任务最多保存和返回原请求张数。Codex 响应中重复出现的同一图片结果只收集一次。
+
 ## 文本结果与失败
 
 HTTP 400 的图片结果被分类为文本结果：`content_policy_violation`、`invalid_image_input`、`upstream_text_reply` 和 `unsupported_model`。这类结果会保留可展示的上游文本，不将账号切换或账号记失败。

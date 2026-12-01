@@ -43,6 +43,21 @@ sequenceDiagram
 sources finish through `RemoteAccountImportJob.finish`; source adapters do not
 implement a second save lifecycle. The UI owns polling and presentation only.
 
+OAuth import uses the existing admin-only start and finish routes.
+`OAuthLoginService` creates a short-lived Codex PKCE session and validates the
+browser callback before exchanging its code. The browser can copy the loopback
+URL even when the callback page is unreachable. `AccountService` persists the
+Codex Upstream Account and selects the refresh client from known token claims,
+with the Platform client as the fallback for legacy credentials. Targeted Codex
+reauthorization binds the session to the existing management ID and credential
+generation. It compares the upstream user and workspace before applying the
+existing credential rotation transaction. Closing or replacing a pending OAuth
+session invalidates its callback.
+
+Refresh Token exchanges use a database coordination lease keyed by the
+credential fingerprint. After acquiring it, the refresher checks the current
+persisted credential generation before sending the upstream request.
+
 ## Studio Image Task
 
 ```mermaid

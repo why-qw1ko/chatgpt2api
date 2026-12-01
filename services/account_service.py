@@ -5,6 +5,7 @@ import json
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -33,6 +34,15 @@ from services.image_failure import ImageFailure, classify_image_exception, image
 from services.log_service import (
     LOG_TYPE_ACCOUNT,
     log_service,
+)
+from services.openai_oauth import (
+    CODEX_CLIENT_ID,
+    CODEX_REFRESH_SCOPE,
+    PLATFORM_CLIENT_ID,
+    TOKEN_URL,
+    codex_credential_identity,
+    oauth_error_fields,
+    token_client_id,
 )
 from services.storage.base import (
     StorageBackend,
@@ -95,6 +105,10 @@ class TerminalRefreshTokenError(OAuthRefreshError):
         self.failure = image_failure("auth_invalid", raw_detail=str(self))
 
 
+class OAuthAccountIdentityMismatchError(ValueError):
+    """The authorized user or workspace differs from the target account."""
+
+
 class RefreshCredentialsChangedError(RuntimeError):
     """Refresh credentials changed while an OAuth request was in flight."""
 
@@ -121,8 +135,6 @@ class AccountService:
     _GIT_ACCOUNT_SNAPSHOT_TTL_SECONDS = 60.0
     # Operational totals only; resettable state such as invalid_count stays LWW.
     _ADDITIVE_ACCOUNT_COUNTER_FIELDS = frozenset({"success", "fail"})
-    _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
-    _OAUTH_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
     _OAUTH_USER_AGENT = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -131,7 +143,10 @@ class AccountService:
     _TERMINAL_REFRESH_ERROR_CODES = frozenset({
         "invalid_grant",
         "invalid_refresh_token",
+        "refresh_token_expired",
         "refresh_token_invalidated",
+        "refresh_token_reused",
+        "token_revoked",
     })
     _TERMINAL_REFRESH_MESSAGE_FRAGMENTS = ("session has ended",)
     # 刷新进度追踪
@@ -426,30 +441,27 @@ class AccountService:
         self,
         *,
         wait_for_refresh: bool = False,
+        force: bool = False,
     ) -> bool:
         now = time.monotonic()
         ttl = self._account_snapshot_ttl_seconds()
         with self._lock:
-            if (
-                now - self._account_snapshot_checked_at
-                < ttl
-            ):
+            if not force and now - self._account_snapshot_checked_at < ttl:
                 return False
 
         if not self._account_snapshot_refresh_lock.acquire(blocking=wait_for_refresh):
             return False
         try:
             with self._lock:
-                if (
-                    time.monotonic() - self._account_snapshot_checked_at
-                    < ttl
-                ):
+                if not force and time.monotonic() - self._account_snapshot_checked_at < ttl:
                     return False
                 expected_revision = self._accounts_revision
 
             try:
                 loaded, revision, _ = self._read_accounts_snapshot()
             except Exception:
+                if force:
+                    raise
                 with self._lock:
                     if self._accounts_revision == expected_revision:
                         self._account_snapshot_checked_at = time.monotonic()
@@ -1138,27 +1150,6 @@ class AccountService:
         except Exception:
             return ""
 
-    @staticmethod
-    def _oauth_refresh_error_fields(data: object) -> tuple[str, str]:
-        if not isinstance(data, dict):
-            return "", ""
-        error = data.get("error")
-        nested = error if isinstance(error, dict) else {}
-        code = str(
-            nested.get("code")
-            or data.get("code")
-            or (error if isinstance(error, str) else "")
-            or ""
-        ).strip()
-        description = str(
-            data.get("error_description")
-            or nested.get("message")
-            or data.get("message")
-            or nested.get("description")
-            or ""
-        ).strip()
-        return code, description
-
     @classmethod
     def _is_terminal_refresh_error(cls, status_code: int, error_code: str, description: str) -> bool:
         if status_code in {408, 429} or status_code >= 500:
@@ -1306,22 +1297,32 @@ class AccountService:
         from curl_cffi import requests
         from services.proxy_service import proxy_settings
 
+        credentials = account or {}
+        client_id = token_client_id(
+            credentials.get("access_token") or "",
+            credentials.get("id_token") or "",
+        ) or PLATFORM_CLIENT_ID
+        form = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        }
+        if client_id == CODEX_CLIENT_ID:
+            form["scope"] = CODEX_REFRESH_SCOPE
+
         session = requests.Session(**proxy_settings.build_session_kwargs(account=account, impersonate="chrome110", verify=True))
         try:
             with account_processing_slot():
                 response = session.post(
-                    self._OAUTH_TOKEN_URL,
+                    TOKEN_URL,
                     headers={
                         "Accept": "application/json",
                         "Content-Type": "application/x-www-form-urlencoded",
                         "User-Agent": self._OAUTH_USER_AGENT,
                     },
-                    data={
-                        "grant_type": "refresh_token",
-                        "refresh_token": refresh_token,
-                        "client_id": self._OAUTH_CLIENT_ID,
-                    },
+                    data=form,
                     timeout=60,
+                    allow_redirects=False,
                 )
             raw_text = self._safe_response_text(response)
             try:
@@ -1330,7 +1331,7 @@ class AccountService:
                 data = {}
             status_code = int(getattr(response, "status_code", 0) or 0)
             if status_code != 200 or not isinstance(data, dict) or not data.get("access_token"):
-                error_code, description = self._oauth_refresh_error_fields(data)
+                error_code, description = oauth_error_fields(data)
                 description = description or raw_text
                 error_type = (
                     TerminalRefreshTokenError
@@ -1425,6 +1426,27 @@ class AccountService:
             }
             rotations.append((new_token, alias_sources))
         return rotations
+
+    @classmethod
+    def oauth_account_key(cls, account: dict) -> tuple[str, str]:
+        account_id = str(account.get("management_id") or "").strip()
+        generation = cls._credential_generation("", account)
+        version = hashlib.sha256(json.dumps(generation).encode("utf-8")).hexdigest()
+        return account_id, version
+
+    def reauthorize_codex_account(self, account: dict, token_data: dict) -> None:
+        old_token, refresh_token, last_refresh_at = self._credential_generation("", account)
+        current_identity = codex_credential_identity(old_token, account.get("id_token") or "")
+        new_identity = codex_credential_identity(token_data["access_token"], token_data.get("id_token") or "")
+        if current_identity is None or current_identity != new_identity:
+            raise OAuthAccountIdentityMismatchError("授权账号或工作区与原账号不一致，请选用原账号重新授权")
+        self._apply_refreshed_tokens(
+            old_token,
+            token_data,
+            "oauth_reauthorize",
+            expected_refresh_token=refresh_token,
+            expected_last_token_refresh_at=last_refresh_at,
+        )
 
     def _apply_refreshed_tokens(
         self,
@@ -1535,12 +1557,45 @@ class AccountService:
 
         log_service.add(
             LOG_TYPE_ACCOUNT,
-            "refresh_token 已刷新 access_token",
+            "OAuth 重新授权已更新凭据" if event == "oauth_reauthorize" else "refresh_token 已刷新 access_token",
             {"source": event, "token": anonymize_token(new_token), "rotated": rotated},
         )
         return new_token
 
     def _refresh_access_token_owner(
+        self,
+        active_token: str,
+        refresh_token: str,
+        account: dict,
+        *,
+        event: str,
+        image_scope: bool,
+    ) -> str:
+        fingerprint = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+        generation = self._credential_generation(active_token, account)
+        with ExitStack() as lease:
+            try:
+                coordinated = lease.enter_context(self.storage.credential_refresh_lock(fingerprint))
+            except TimeoutError:
+                raise OAuthRefreshError(0, "refresh_in_progress", "该账号正在刷新，请稍后重试") from None
+
+            if coordinated:
+                latest = self.storage.load_account_for_refresh(active_token)
+                if latest is None or self._credential_generation(active_token, latest) != generation:
+                    self._refresh_accounts_snapshot_if_stale(wait_for_refresh=True, force=True)
+                    raise RefreshCredentialsChangedError()
+                if (
+                    latest.get("last_token_refresh_error_at") != account.get("last_token_refresh_error_at")
+                    and self._recent_token_refresh_error(latest)
+                ):
+                    self._refresh_accounts_snapshot_if_stale(wait_for_refresh=True, force=True)
+                    raise OAuthRefreshError(0, "recent_refresh_result", "另一实例刚完成刷新尝试，请查看账号状态")
+                account = latest
+            return self._exchange_account_refresh(
+                active_token, refresh_token, account, event=event, image_scope=image_scope,
+            )
+
+    def _exchange_account_refresh(
         self,
         active_token: str,
         refresh_token: str,
@@ -1564,8 +1619,16 @@ class AccountService:
             exc.expected_last_token_refresh_at = str(
                 account.get("last_token_refresh_at") or ""
             )
-            current_token, current_refresh_token, current = self._credential_snapshot(active_token)
-            if not current or (current_token, current_refresh_token) != (active_token, refresh_token):
+            exc.recorded = self._record_token_refresh_error(
+                active_token,
+                event,
+                str(exc),
+                expected_access_token=active_token,
+                expected_refresh_token=refresh_token,
+                expected_last_token_refresh_at=exc.expected_last_token_refresh_at,
+                terminal=True,
+            )
+            if not exc.recorded:
                 raise RefreshCredentialsChangedError() from exc
             raise
         except Exception as exc:
@@ -1700,6 +1763,8 @@ class AccountService:
                         access_token = current_token
                         continue
                     raise RefreshCredentialsChangedError() from exc
+                if getattr(exc, "recorded", False):
+                    raise
                 error_str = str(exc)
                 recorded = self._record_token_refresh_error(
                     active_token,

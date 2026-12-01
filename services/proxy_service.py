@@ -12,6 +12,7 @@ from typing import Callable, Mapping
 from urllib import request as urllib_request
 from urllib.parse import quote, urlparse
 
+from curl_cffi import CurlOpt
 from curl_cffi.requests import Session
 
 from services.config import config
@@ -427,11 +428,7 @@ class ProxySettingsStore:
         **session_kwargs,
     ) -> dict[str, object]:
         profile = self.get_profile(account=account, proxy=proxy, resource=resource, upstream=upstream)
-        if profile.proxy_url:
-            session_kwargs["proxy"] = profile.proxy_url
-        if profile.skip_ssl_verify:
-            session_kwargs["verify"] = False
-        return session_kwargs
+        return self.build_session_kwargs_from_profile(profile, **session_kwargs)
 
     @staticmethod
     def build_session_kwargs_from_profile(
@@ -440,6 +437,11 @@ class ProxySettingsStore:
     ) -> dict[str, object]:
         if profile.proxy_url:
             session_kwargs["proxy"] = profile.proxy_url
+        elif profile.proxy_source.endswith("_direct"):
+            session_kwargs["curl_options"] = {
+                **(session_kwargs.get("curl_options") or {}),
+                CurlOpt.PROXY: "",
+            }
         if profile.skip_ssl_verify:
             session_kwargs["verify"] = False
         return session_kwargs
@@ -1038,15 +1040,15 @@ def _redact_url_credentials(text: str) -> str:
     )
 
 
-def test_proxy(url: str = "", *, timeout: float = 15.0) -> dict:
-    candidate = normalize_proxy_url(_clean(url))
-    proxy_source = "input"
-    if not candidate:
+def test_proxy(url: str = "", *, timeout: float = 15.0, direct: bool = False) -> dict:
+    candidate = "" if direct else normalize_proxy_url(_clean(url))
+    proxy_source = "direct" if direct else "input"
+    if not candidate and not direct:
         profile = proxy_settings.get_profile(upstream=True)
         candidate = profile.proxy_url
         proxy_source = profile.proxy_source
     result_base = {"proxy_source": proxy_source, "has_proxy": bool(candidate)}
-    if not candidate:
+    if not candidate and not direct:
         return {
             "ok": False,
             "status": 0,
@@ -1054,7 +1056,7 @@ def test_proxy(url: str = "", *, timeout: float = 15.0) -> dict:
             "error": "no active proxy configured",
             **result_base,
         }
-    if not _is_valid_proxy_url(candidate):
+    if candidate and not _is_valid_proxy_url(candidate):
         return {
             "ok": False,
             "status": 0,
@@ -1062,20 +1064,31 @@ def test_proxy(url: str = "", *, timeout: float = 15.0) -> dict:
             "error": "invalid proxy url",
             **result_base,
         }
-    session = Session(impersonate="edge101", verify=not proxy_settings.should_skip_ssl_verify(), proxy=candidate)
+    curl_options = {CurlOpt.MAXFILESIZE_LARGE: 64 * 1024}
+    if direct:
+        curl_options[CurlOpt.PROXY] = ""
+    session = Session(
+        impersonate="edge101",
+        verify=not proxy_settings.should_skip_ssl_verify(),
+        proxy=candidate or None,
+        curl_options=curl_options,
+    )
     started = time.perf_counter()
     try:
         response = session.get(
             "https://chatgpt.com/api/auth/csrf",
             headers={"user-agent": "Mozilla/5.0 (chatgpt2api proxy test)"},
             timeout=timeout,
+            allow_redirects=False,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)
+        status = int(response.status_code)
+        ok = 200 <= status < 500 and status != 407
         return {
-            "ok": response.status_code < 500,
-            "status": int(response.status_code),
+            "ok": ok,
+            "status": status,
             "latency_ms": latency_ms,
-            "error": None if response.status_code < 500 else f"HTTP {response.status_code}",
+            "error": None if ok else ("代理要求身份验证（HTTP 407）" if status == 407 else f"HTTP {status}"),
             **result_base,
         }
     except Exception as exc:

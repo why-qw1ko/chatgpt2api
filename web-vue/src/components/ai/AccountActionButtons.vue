@@ -49,6 +49,7 @@ const emit = defineEmits<{
   (e: 'toggle-enabled'): void
   (e: 'sync-account'): void
   (e: 'refresh-access-token'): void
+  (e: 'reauthorize'): void
   (e: 'remove'): void
 }>()
 
@@ -73,6 +74,7 @@ const menuItems = computed<ActionMenuItem[]>(() => actionMenuGroups(
       label: refreshAccessTokenLabel.value,
       disabled: props.busy || !props.item.can_refresh_access_token,
     },
+    ...(props.item.can_reauthorize ? [{ key: 'reauthorize', label: '重新授权' }] : []),
     {
       key: 'sync-account',
       label: props.syncing ? '同步中...' : '同步账号与额度',
@@ -101,6 +103,7 @@ function handleSelect(key: string) {
   if (key === 'toggle-enabled') emit('toggle-enabled')
   if (key === 'sync-account') emit('sync-account')
   if (key === 'refresh-access-token') emit('refresh-access-token')
+  if (key === 'reauthorize') emit('reauthorize')
   if (key === 'remove') emit('remove')
 }
 </script>

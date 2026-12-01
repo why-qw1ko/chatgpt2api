@@ -45,4 +45,8 @@ def install_exception_handlers(app: FastAPI) -> None:
             return _compatible_error_response(request, exc.errors(), 422)
         if request.url.path == "/api/auth/users" or request.url.path.startswith("/api/auth/users/"):
             return JSONResponse(status_code=422, content={"detail": {"error": "用户密钥参数格式不正确"}})
+        if request.url.path.rstrip("/") in {
+            "/api/accounts/oauth/start", "/api/accounts/oauth/finish", "/api/accounts/oauth/cancel",
+        }:
+            return JSONResponse(status_code=422, content={"detail": {"error": "OAuth 参数格式不正确或超出长度限制"}})
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors())})

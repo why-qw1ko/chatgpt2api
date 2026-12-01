@@ -33,6 +33,7 @@ requirements may move to `archive/` after links and this index are updated.
 - [Console theme preferences](0002-console-theme-preferences.md)
 - [Studio continuity and User Key operations](0003-studio-continuity-and-user-key-operations.md)
 - [Studio chat context](0004-studio-chat-context.md)
+- [Account recovery, quota overview, and proxy diagnostics](0005-account-quota-and-egress.md)
 
 PRDs are planning evidence, never proof that the product already behaves as
 described.

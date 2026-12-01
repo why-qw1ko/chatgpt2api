@@ -1,6 +1,6 @@
-import { nextTick, ref } from 'vue'
+import { nextTick, onScopeDispose, ref } from 'vue'
 
-import { accountsApi, type AccountImportPayload, type AccountSourceType } from '@/api/accounts'
+import { accountsApi, type Account, type AccountImportPayload, type AccountSourceType } from '@/api/accounts'
 import {
   accountImportsApi,
   type RemoteAccountImportStarted,
@@ -156,6 +156,27 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   const oauthSessionId = ref('')
   const oauthAuthorizeUrl = ref('')
   const oauthRedirectUriPrefix = ref('')
+  const oauthTarget = ref<Account | null>(null)
+  const oauthError = ref('')
+  const oauthSuccess = ref(false)
+  const oauthSeconds = ref(0)
+  let oauthTimer: number | undefined
+
+  function stopOAuthTimer() {
+    window.clearInterval(oauthTimer)
+    oauthTimer = undefined
+  }
+
+  function clearOAuthSession() {
+    stopOAuthTimer()
+    oauthSessionId.value = ''
+    oauthAuthorizeUrl.value = ''
+    oauthRedirectUriPrefix.value = ''
+    oauthSeconds.value = 0
+    oauthCallbackText.value = ''
+  }
+
+  onScopeDispose(stopOAuthTimer)
   const manualTokenText = ref('')
   const sessionJsonText = ref('')
   const toast = useToast()
@@ -166,24 +187,56 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     importTargetGroupValue.value === '__preserve__' ? null : importTargetGroupValue.value
   )
 
-  function setImportMode(mode: AccountImportMode) {
+  async function cancelOAuthSession() {
+    if (!oauthSessionId.value) return true
+    importBusy.value = true
+    try {
+      await accountImportsApi.cancelOAuthLogin(oauthSessionId.value)
+      clearOAuthSession()
+      return true
+    } catch (error) {
+      oauthError.value = options.normalizeErrorMessage(error)
+      return false
+    } finally {
+      importBusy.value = false
+    }
+  }
+
+  async function setImportMode(mode: AccountImportMode) {
+    if (importBusy.value || mode === importMode.value) return
+    if (oauthSessionId.value && !await cancelOAuthSession()) return
+    oauthError.value = ''
     importMode.value = mode
   }
 
-  async function openImportModal(mode: AccountImportMode = 'access_token') {
-    if (options.bulkProgress.batchBusy.value) {
+  async function openImportModal(mode: AccountImportMode = 'access_token', target: Account | null = null) {
+    if (options.bulkProgress.batchBusy.value || importBusy.value) {
       toast.warning('请等待当前账号任务完成')
       return
     }
+    if (oauthSessionId.value && !await cancelOAuthSession()) return
     options.bulkProgress.close()
+    oauthTarget.value = target
+    oauthError.value = ''
+    oauthSuccess.value = false
+    importMode.value = mode
     showImportModal.value = true
-    setImportMode(mode)
-    void options.loadGroups?.({ silentErrorToast: true })
+    if (target) await startOAuthLogin()
+    else void options.loadGroups?.({ silentErrorToast: true })
   }
 
-  function closeImportModal() {
+  function openOAuthReauthorization(account: Account) {
+    if (account.can_reauthorize) void openImportModal('oauth_login', account)
+  }
+
+  async function closeImportModal() {
     if (importBusy.value) return
+    if (oauthSessionId.value && !await cancelOAuthSession()) return
     showImportModal.value = false
+    oauthTarget.value = null
+    oauthEmailHint.value = ''
+    oauthError.value = ''
+    oauthSuccess.value = false
   }
 
   function refreshAccountListInBackground() {
@@ -451,30 +504,38 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   }
 
   async function startOAuthLogin() {
+    if (importBusy.value) return
     importBusy.value = true
+    oauthError.value = ''
     try {
-      const result = await accountImportsApi.startOAuthLogin(oauthEmailHint.value)
-      oauthSessionId.value = String(result.session_id || '')
-      oauthAuthorizeUrl.value = String(result.authorize_url || '')
-      oauthRedirectUriPrefix.value = String(result.redirect_uri_prefix || '')
-      oauthCallbackText.value = ''
-      if (!oauthSessionId.value || !oauthAuthorizeUrl.value) {
+      const result = await accountImportsApi.startOAuthLogin({
+        email_hint: oauthEmailHint.value,
+        ...(oauthTarget.value ? { account_id: oauthTarget.value.id } : {}),
+        ...(oauthSessionId.value ? { replace_session_id: oauthSessionId.value } : {}),
+      })
+      const seconds = Number(result.expires_in)
+      if (!result.session_id || !result.authorize_url || !Number.isFinite(seconds) || seconds <= 0) {
         throw new Error('后端没有返回完整的 OAuth 授权会话')
       }
-      window.open(oauthAuthorizeUrl.value, '_blank', 'noopener,noreferrer')
-      toast.success('OAuth 授权链接已生成')
+      clearOAuthSession()
+      oauthSessionId.value = result.session_id
+      oauthAuthorizeUrl.value = result.authorize_url
+      oauthRedirectUriPrefix.value = result.redirect_uri_prefix
+      const deadline = Date.now() + seconds * 1000
+      oauthSeconds.value = seconds
+      oauthTimer = window.setInterval(() => {
+        oauthSeconds.value = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+        if (!oauthSeconds.value) stopOAuthTimer()
+      }, 1000)
     } catch (error) {
-      options.setError('生成 OAuth 授权链接失败', error)
+      oauthError.value = options.normalizeErrorMessage(error)
     } finally {
       importBusy.value = false
     }
   }
 
   function openOAuthAuthorizeUrl() {
-    if (!oauthAuthorizeUrl.value) {
-      void startOAuthLogin()
-      return
-    }
+    if (!oauthAuthorizeUrl.value || !oauthSeconds.value) return
     window.open(oauthAuthorizeUrl.value, '_blank', 'noopener,noreferrer')
   }
 
@@ -495,48 +556,42 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   async function finishOAuthLogin() {
     const sessionId = oauthSessionId.value.trim()
     const callback = oauthCallbackText.value.trim()
-    if (!sessionId) {
-      toast.warning('请先生成 OAuth 授权链接')
+    if (importBusy.value || !sessionId || !callback || !oauthSeconds.value) return
+
+    importBusy.value = true
+    oauthError.value = ''
+    const target = oauthTarget.value
+    let result
+    try {
+      result = await accountImportsApi.finishOAuthLogin({
+        session_id: sessionId,
+        callback,
+        target_group_id: target ? null : targetGroupId(),
+        ...(target ? { account_id: target.id } : {}),
+      })
+    } catch (error) {
+      oauthError.value = options.normalizeErrorMessage(error)
+      importBusy.value = false
       return
     }
-    if (!callback) {
-      toast.warning('请先粘贴 callback URL 或 code')
+    clearOAuthSession()
+    refreshAccountListInBackground()
+    if (target) {
+      oauthSuccess.value = true
+      importBusy.value = false
       return
     }
 
-    importBusy.value = true
+    oauthEmailHint.value = ''
     showImportModal.value = false
-    await options.bulkProgress.start('OAuth 登录导入', 1, 'import')
-    options.bulkProgress.update({
-      total: 1,
-      processed: 0,
-      stage: 'read_credentials',
-      stage_label: '读取凭据',
-    })
-    let added = 0
-    let skipped = 0
+    const added = Math.max(0, Number(result.added || 0))
+    const skipped = Math.max(0, Number(result.skipped || 0))
+    const accountIds = Array.from(new Set(result.updated_ids || []))
+    const errors = (result.errors || []).map(operationErrorText).filter(Boolean)
     let synced = 0
-    let accountIds: string[] = []
-    const errors: string[] = []
-    let credentialsSaved = false
     try {
-      options.bulkProgress.update({
-        total: 1,
-        processed: 0,
-        stage: 'save_accounts',
-        stage_label: '保存账号',
-      })
-      const result = await accountImportsApi.finishOAuthLogin(sessionId, callback, targetGroupId())
-      credentialsSaved = true
-      added = Math.max(0, Number(result.added || 0))
-      skipped = Math.max(0, Number(result.skipped || 0))
-      accountIds = Array.from(new Set(result.updated_ids || []))
+      await options.bulkProgress.start('OAuth 登录导入', 1, 'import')
       options.bulkProgress.appendEvents(result.events || [])
-      errors.push(
-        ...(result.errors || [])
-          .map(operationErrorText)
-          .filter(Boolean),
-      )
 
       if (accountIds.length > 0) {
         options.bulkProgress.update({
@@ -574,39 +629,18 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
         stage_label: '完成',
         import_result: { added, skipped, synced, failed: errors.length },
       })
-      oauthEmailHint.value = ''
-      oauthCallbackText.value = ''
-      oauthSessionId.value = ''
-      oauthAuthorizeUrl.value = ''
-      oauthRedirectUriPrefix.value = ''
       refreshAccountListInBackground()
     } catch (error) {
       const message = options.normalizeErrorMessage(error)
-      if (credentialsSaved) {
-        errors.push(message)
-      }
       options.bulkProgress.finish({
         total: 1,
-        processed: credentialsSaved ? 1 : 0,
+        processed: 1,
         stage: 'completed',
         stage_label: '完成',
-        error: credentialsSaved ? `凭据已保存，后续同步未完成：${message}` : message,
-        import_result: {
-          added,
-          skipped,
-          synced,
-          failed: Math.max(1, errors.length),
-        },
+        error: `凭据已保存，后续同步未完成：${message}`,
+        import_result: { added, skipped, synced, failed: errors.length + 1 },
       })
-      options.setError(credentialsSaved ? 'OAuth 凭据已保存，但同步失败' : 'OAuth 登录导入失败', error, false)
-      if (credentialsSaved) {
-        oauthEmailHint.value = ''
-        oauthCallbackText.value = ''
-        oauthSessionId.value = ''
-        oauthAuthorizeUrl.value = ''
-        oauthRedirectUriPrefix.value = ''
-        refreshAccountListInBackground()
-      }
+      refreshAccountListInBackground()
     } finally {
       importBusy.value = false
       options.bulkProgress.end()
@@ -705,6 +739,11 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     oauthSessionId,
     oauthAuthorizeUrl,
     oauthRedirectUriPrefix,
+    oauthTarget,
+    oauthError,
+    oauthSuccess,
+    oauthSeconds,
+    openOAuthReauthorization,
     manualTokenText,
     sessionJsonText,
     setImportMode,

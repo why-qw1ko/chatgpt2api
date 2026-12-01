@@ -254,9 +254,7 @@ def call_image_counts(item: Mapping[str, Any]) -> tuple[int, int, int, str]:
     monitor = monitor if isinstance(monitor, Mapping) else {}
     images = monitor.get("images") if isinstance(monitor.get("images"), Mapping) else {}
 
-    requested = max(
-        explicit_requested or 0,
-        _int(request_meta.get("n")),
+    requested = _int(request_meta.get("n")) or explicit_requested or max(
         max((_int(attempt.get("slot")) for attempt in attempts), default=0),
         max(
             (
@@ -283,13 +281,13 @@ def call_image_counts(item: Mapping[str, Any]) -> tuple[int, int, int, str]:
         succeeded = max(len(succeeded_slots), result_count)
     else:
         succeeded = result_count
-    requested = max(requested, succeeded)
+    if not requested:
+        requested = succeeded + (explicit_failed or 0)
 
     if explicit_failed is not None:
         failed = explicit_failed
     else:
         failed = max(0, requested - succeeded)
-    requested = max(requested, succeeded + failed)
 
     explicit_status = _clean(_value(item, "image_result_status")).lower()
     if explicit_status in {"success", "failed", "partial_success"}:
@@ -540,6 +538,8 @@ def _result_text(summary: Mapping[str, Any]) -> str:
     error_label = _image_failure_label(summary.get("error_code"))
     summary_text = _clean(summary.get("summary"))
 
+    if requested > 0 and succeeded > requested and outcome in {"success", "partial_success"}:
+        return f"生成 {succeeded} 张图片（请求 {requested} 张）"
     if outcome == "partial_success":
         return f"生成 {succeeded}/{requested} 张图片"
     if outcome == "text_review":

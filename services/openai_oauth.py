@@ -1,48 +1,68 @@
-"""Shared OpenAI OAuth protocol constants and request headers."""
+"""OpenAI OAuth client bindings and token response fields."""
 
 from __future__ import annotations
 
+from services.account_credentials import decode_access_token_payload
 
-auth_base = "https://auth.openai.com"
-platform_base = "https://platform.openai.com"
-platform_oauth_client_id = "app_2SKx67EdpoN0G6j64rFvigXD"
-platform_oauth_redirect_uri = f"{platform_base}/auth/callback"
-platform_oauth_audience = "https://api.openai.com/v1"
-platform_auth0_client = "eyJuYW1lIjoiYXV0aDAtc3BhLWpzIiwidmVyc2lvbiI6IjEuMjEuMCJ9"
 
-user_agent = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/142.0.0.0 Safari/537.36"
-)
-sec_ch_ua = '"Chromium";v="142", "Google Chrome";v="142", "Not_A Brand";v="99"'
-sec_ch_ua_full_version_list = (
-    '"Chromium";v="142.0.0.0", '
-    '"Google Chrome";v="142.0.0.0", '
-    '"Not_A Brand";v="99.0.0.0"'
-)
+AUTH_BASE = "https://auth.openai.com"
+TOKEN_URL = f"{AUTH_BASE}/oauth/token"
+PLATFORM_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
+CODEX_REFRESH_SCOPE = "openid profile email"
 
-common_headers = {
-    "accept": "application/json",
-    "accept-encoding": "gzip, deflate, br",
-    "accept-language": "en-US,en;q=0.9",
-    "cache-control": "no-cache",
-    "connection": "keep-alive",
-    "content-type": "application/json",
-    "dnt": "1",
-    "origin": auth_base,
-    "priority": "u=1, i",
-    "sec-gpc": "1",
-    "sec-ch-ua": sec_ch_ua,
-    "sec-ch-ua-arch": '"x86_64"',
-    "sec-ch-ua-bitness": '"64"',
-    "sec-ch-ua-full-version-list": sec_ch_ua_full_version_list,
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-model": '""',
-    "sec-ch-ua-platform": '"Windows"',
-    "sec-ch-ua-platform-version": '"10.0.0"',
-    "sec-fetch-dest": "empty",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-site": "same-origin",
-    "user-agent": user_agent,
-}
+_KNOWN_CLIENTS = (PLATFORM_CLIENT_ID, CODEX_CLIENT_ID)
+
+
+def token_client_id(access_token: str, id_token: str = "") -> str | None:
+    """Identify a known OAuth client from claims for refresh routing only."""
+    access = decode_access_token_payload(access_token)
+    identity = decode_access_token_payload(id_token)
+    for value in (access.get("client_id"), access.get("azp"), identity.get("azp")):
+        if isinstance(value, str) and value in _KNOWN_CLIENTS:
+            return value
+
+    audience = identity.get("aud")
+    if isinstance(audience, str):
+        return audience if audience in _KNOWN_CLIENTS else None
+    if isinstance(audience, list):
+        known_audiences = [client_id for client_id in _KNOWN_CLIENTS if client_id in audience]
+        if len(known_audiences) == 1:
+            return known_audiences[0]
+    return None
+
+
+def codex_credential_identity(access_token: str, id_token: str = "") -> tuple[str, str] | None:
+    """Read a workspace and user pair for an existing-account credential update."""
+    for token in (access_token, id_token):
+        claims = decode_access_token_payload(token)
+        auth = claims.get("https://api.openai.com/auth")
+        if not isinstance(auth, dict):
+            continue
+        workspace = auth.get("chatgpt_account_id")
+        user = auth.get("chatgpt_user_id") or auth.get("user_id") or claims.get("sub")
+        if isinstance(workspace, str) and isinstance(user, str) and workspace.strip() and user.strip():
+            return workspace.strip(), user.strip()
+    return None
+
+
+def oauth_error_fields(data: object) -> tuple[str, str]:
+    if not isinstance(data, dict):
+        return "", ""
+    error = data.get("error")
+    nested = error if isinstance(error, dict) else {}
+    code = str(
+        nested.get("code")
+        or data.get("code")
+        or (error if isinstance(error, str) else "")
+        or ""
+    ).strip()
+    description = str(
+        data.get("error_description")
+        or nested.get("message")
+        or data.get("message")
+        or nested.get("description")
+        or ""
+    ).strip()
+    return code, description

@@ -62,7 +62,7 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'gallery',
         name: 'gallery',
         component: () => import('@/views/Gallery.vue'),
-        meta: { requiredCapability: 'studio' },
+        meta: { requiredCapability: 'studio', management: true },
       },
       {
         path: 'studio',

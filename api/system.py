@@ -86,6 +86,7 @@ from services.update_service import UpdateInstallError, update_service
 
 class ProxyTestRequest(BaseModel):
     url: str = ""
+    direct: bool = False
 
 
 class ClearanceTestRequest(BaseModel):
@@ -463,6 +464,10 @@ def create_router(app_version: str) -> APIRouter:
     async def test_proxy_endpoint(body: ProxyTestRequest, authorization: str | None = Header(default=None)):
         require_admin(authorization)
         explicit_url = (body.url or "").strip()
+        if body.direct:
+            if explicit_url:
+                raise HTTPException(status_code=400, detail={"error": "直连检测不接受代理地址"})
+            return {"result": await run_in_threadpool(test_proxy, direct=True)}
         if explicit_url:
             try:
                 candidate = normalize_proxy_node_url(explicit_url)

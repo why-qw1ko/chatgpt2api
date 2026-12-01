@@ -39,8 +39,18 @@ from services.account_operation_events import (
 )
 from services.account_import_job import RemoteImportJobConflictError
 from services.account_test_service import account_test_service
-from services.account_service import account_service
-from services.account_view import account_detail, account_row, account_status_category
+from services.account_service import (
+    OAuthAccountIdentityMismatchError,
+    RefreshCredentialsChangedError,
+    account_service,
+)
+from services.account_view import (
+    account_detail,
+    account_quota_overview,
+    account_row,
+    account_status_category,
+    can_reauthorize_codex_account,
+)
 from services.config import config
 from services.cpa_service import cpa_config, cpa_import_service, list_remote_files
 from services.image_quota_service import image_quota_service
@@ -202,13 +212,20 @@ class Sub2APIImportRequest(BaseModel):
 
 class OAuthLoginStartRequest(BaseModel):
     """起始 OAuth 桥。email_hint 可选，仅用于让 OpenAI 登录页预填邮箱。"""
-    email_hint: str = ""
+    email_hint: str = Field(default="", max_length=320)
+    account_id: str = Field(default="", max_length=128)
+    replace_session_id: str = Field(default="", max_length=128)
+
+
+class OAuthLoginCancelRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
 
 
 class OAuthLoginFinishRequest(BaseModel):
     """提交 callback。callback 既可以是完整 URL 也可以只填 code。"""
-    session_id: str = ""
-    callback: str = ""
+    session_id: str = Field(default="", max_length=128)
+    callback: str = Field(default="", max_length=8192)
+    account_id: str = Field(default="", max_length=128)
     target_group_id: str | None = None
 
 
@@ -475,6 +492,17 @@ def _resolve_account_targets(
         if account_id:
             resolved_ids.append(account_id)
     return _unique_tokens(tokens), list(dict.fromkeys(resolved_ids)), missing_ids
+
+
+def _oauth_reauthorization_account(account_id: str) -> dict[str, Any] | None:
+    if not account_id:
+        return None
+    account = _get_account_by_id(account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail={"error": "原账号已不存在"})
+    if not can_reauthorize_codex_account(account):
+        raise HTTPException(status_code=409, detail={"error": "原账号缺少可核对的 Codex 账号和工作区标识"})
+    return account
 
 
 def _account_not_found_errors(account_ids: list[str]) -> list[dict[str, str]]:
@@ -1112,6 +1140,7 @@ def _accounts_page(
         "items": [_account_for_api(item, group_names) for item in filtered[start:end]],
         "total": len(filtered),
         "all_total": len(items),
+        "quota_overview": account_quota_overview(filtered, is_unlimited=_account_unlimited_quota),
         "page": safe_page,
         "page_size": safe_page_size,
     }
@@ -2179,10 +2208,27 @@ def create_router() -> APIRouter:
     ):
         """登记一次 PKCE 会话，返回可让用户浏览器打开的 authorize URL。"""
         require_admin(authorization)
+        account = await run_in_threadpool(_oauth_reauthorization_account, body.account_id)
         try:
-            return await run_in_threadpool(oauth_login_service.start, body.email_hint)
+            return await run_in_threadpool(
+                oauth_login_service.start,
+                body.email_hint if account is None else _clean_text(account.get("email")),
+                account_key=account_service.oauth_account_key(account) if account else None,
+                replace_session_id=body.replace_session_id,
+            )
         except OAuthLoginError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/accounts/oauth/cancel")
+    async def cancel_oauth_login(
+            body: OAuthLoginCancelRequest,
+            authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        try:
+            return {"cancelled": await run_in_threadpool(oauth_login_service.cancel, body.session_id)}
+        except OAuthLoginError as exc:
+            raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
 
     @router.post("/api/accounts/oauth/finish")
     async def finish_oauth_login(
@@ -2191,26 +2237,29 @@ def create_router() -> APIRouter:
     ):
         """收用户从浏览器抓回的 callback URL / code，换出 token 三件套并落盘。"""
         require_admin(authorization)
-        print(
-            "[oauth-login] finish called: "
-            f"session_present={bool(body.session_id)}, "
-            f"callback_present={bool(body.callback)}, "
-            f"callback_length={len(body.callback or '')}",
-            flush=True,
-        )
+        account = await run_in_threadpool(_oauth_reauthorization_account, body.account_id)
+        target_group_id = _target_account_group_id(body.target_group_id) if account is None else None
         try:
-            tokens = await run_in_threadpool(oauth_login_service.finish, body.session_id, body.callback)
+            payload = await run_in_threadpool(
+                oauth_login_service.finish,
+                body.session_id,
+                body.callback,
+                group_id=target_group_id,
+                account_key=account_service.oauth_account_key(account) if account else None,
+                proxy_account=account,
+            )
         except OAuthLoginError as exc:
-            print(f"[oauth-login] finish rejected: {type(exc).__name__}", flush=True)
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 
-        payload = {
-            "access_token": tokens["access_token"],
-            "refresh_token": tokens["refresh_token"],
-            "id_token": tokens["id_token"],
-            "source_type": "web",
-        }
-        target_group_id = _target_account_group_id(body.target_group_id)
+        if account is not None:
+            try:
+                await run_in_threadpool(account_service.reauthorize_codex_account, account, payload)
+            except RefreshCredentialsChangedError as exc:
+                raise HTTPException(status_code=409, detail={"error": "原凭据已变更，请重新发起授权"}) from exc
+            except OAuthAccountIdentityMismatchError as exc:
+                raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+            return _account_mutation_payload(updated=1, updated_ids=[account["management_id"]])
+
         if target_group_id is not None:
             payload["group_id"] = target_group_id
         add_result = await run_in_threadpool(
@@ -2218,7 +2267,7 @@ def create_router() -> APIRouter:
             [payload],
             False,
         )
-        account = account_service.get_account(tokens["access_token"])
+        account = account_service.get_account_by_token_identity(payload["access_token"])
         account_id = _clean_text((account or {}).get("management_id"))
         if not account_id:
             raise HTTPException(status_code=500, detail={"error": "created account could not be resolved"})

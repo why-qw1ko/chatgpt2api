@@ -8,8 +8,9 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
-from sqlalchemy import Column, DateTime, Float, Integer, JSON, String, select, text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import Column, DateTime, Float, Integer, JSON, String, func, select, text
+from sqlalchemy.dialects.postgresql import JSONB, insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import sessionmaker
 
 from services.application_database import (
@@ -126,13 +127,15 @@ class _JsonStateRepository:
 class _DatabaseLease:
     def __init__(
         self,
-        repository: _JsonStateRepository,
+        engine: Any,
         name: str,
         *,
         lease_seconds: float,
         timeout_seconds: float | None,
+        row_lease: bool = False,
     ) -> None:
-        self._repository = repository
+        self._engine = engine
+        self._use_advisory_lock = engine.dialect.name == "postgresql" and not row_lease
         self._name = name
         self._lease_seconds = max(1.0, float(lease_seconds))
         self._timeout_seconds = timeout_seconds
@@ -141,28 +144,29 @@ class _DatabaseLease:
         self._heartbeat_stop = threading.Event()
         self._heartbeat_thread: threading.Thread | None = None
 
-    def __enter__(self) -> None:
+    def __enter__(self) -> bool:
         deadline = (
             None
             if self._timeout_seconds is None
             else time.monotonic() + max(0.0, self._timeout_seconds)
         )
-        if self._repository.engine.dialect.name == "postgresql":
+        if self._use_advisory_lock:
             self._acquire_postgresql(deadline)
         else:
-            self._acquire_sqlite(deadline)
+            self._acquire_row(deadline)
+        return True
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
-        if self._repository.engine.dialect.name == "postgresql":
+        if self._use_advisory_lock:
             self._release_postgresql()
         else:
-            self._release_sqlite()
+            self._release_row()
 
     def _timed_out(self, deadline: float | None) -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
     def _acquire_postgresql(self, deadline: float | None) -> None:
-        connection = self._repository.engine.connect()
+        connection = self._engine.connect()
         try:
             while True:
                 acquired = bool(connection.execute(
@@ -194,64 +198,45 @@ class _DatabaseLease:
         finally:
             connection.close()
 
-    def _acquire_sqlite(self, deadline: float | None) -> None:
-        while not self._try_acquire_sqlite():
+    def _acquire_row(self, deadline: float | None) -> None:
+        while not self._try_acquire_row():
             if self._timed_out(deadline):
                 raise TimeoutError(f"coordination lease is busy: {self._name}")
             time.sleep(0.05)
         self._heartbeat_thread = threading.Thread(
-            target=self._heartbeat_sqlite,
+            target=self._heartbeat_row,
             daemon=True,
             name=f"coordination-lease-{self._name.rsplit(':', 1)[-1]}",
         )
         self._heartbeat_thread.start()
 
-    def _try_acquire_sqlite(self) -> bool:
-        now_epoch = time.time()
-        now = datetime.now(timezone.utc)
-        connection = self._repository.engine.connect()
-        try:
-            connection.execute(text("BEGIN IMMEDIATE"))
-            row = connection.execute(
-                select(ApplicationCoordinationLeaseModel).where(
-                    ApplicationCoordinationLeaseModel.name == self._name
-                )
-            ).mappings().one_or_none()
-            if row is not None and float(row["expires_at"] or 0) > now_epoch:
-                connection.rollback()
-                return False
-            if row is None:
-                connection.execute(
-                    ApplicationCoordinationLeaseModel.__table__.insert().values(
-                        name=self._name,
-                        owner_token=self._owner_token,
-                        expires_at=now_epoch + self._lease_seconds,
-                        updated_at=now,
-                    )
-                )
-            else:
-                connection.execute(
-                    ApplicationCoordinationLeaseModel.__table__.update()
-                    .where(ApplicationCoordinationLeaseModel.name == self._name)
-                    .values(
-                        owner_token=self._owner_token,
-                        expires_at=now_epoch + self._lease_seconds,
-                        updated_at=now,
-                    )
-                )
-            connection.commit()
-            return True
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
+    def _row_lease_clock(self) -> Any:
+        if self._engine.dialect.name == "postgresql":
+            return func.extract("epoch", func.now())
+        return time.time()
 
-    def _heartbeat_sqlite(self) -> None:
+    def _try_acquire_row(self) -> bool:
+        now_epoch = self._row_lease_clock()
+        table = ApplicationCoordinationLeaseModel.__table__
+        insert = postgresql_insert if self._engine.dialect.name == "postgresql" else sqlite_insert
+        owner = {
+            "owner_token": self._owner_token,
+            "expires_at": now_epoch + self._lease_seconds,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        claim = insert(table).values(name=self._name, **owner).on_conflict_do_update(
+            index_elements=[table.c.name],
+            set_=owner,
+            where=table.c.expires_at <= now_epoch,
+        )
+        with self._engine.begin() as connection:
+            return connection.execute(claim).rowcount == 1
+
+    def _heartbeat_row(self) -> None:
         interval = max(0.5, self._lease_seconds / 3)
         while not self._heartbeat_stop.wait(interval):
-            now_epoch = time.time()
-            with self._repository.engine.begin() as connection:
+            now_epoch = self._row_lease_clock()
+            with self._engine.begin() as connection:
                 result = connection.execute(
                     ApplicationCoordinationLeaseModel.__table__.update()
                     .where(
@@ -266,12 +251,12 @@ class _DatabaseLease:
             if result.rowcount != 1:
                 return
 
-    def _release_sqlite(self) -> None:
+    def _release_row(self) -> None:
         self._heartbeat_stop.set()
         thread = self._heartbeat_thread
         if thread is not None:
             thread.join(timeout=1)
-        with self._repository.engine.begin() as connection:
+        with self._engine.begin() as connection:
             connection.execute(
                 ApplicationCoordinationLeaseModel.__table__.delete().where(
                     ApplicationCoordinationLeaseModel.name == self._name,
@@ -280,13 +265,24 @@ class _DatabaseLease:
             )
 
 
+def account_refresh_lease(engine: Any, refresh_fingerprint: str) -> _DatabaseLease:
+    # A row lease leaves the database pool free during the upstream request.
+    return _DatabaseLease(
+        engine,
+        f"account_refresh:{refresh_fingerprint}",
+        lease_seconds=120,
+        timeout_seconds=2,
+        row_lease=True,
+    )
+
+
 class BackupExecutionStateRepository(_JsonStateRepository):
     def __init__(self, database_url: str | None = None) -> None:
         super().__init__(BackupExecutionStateModel, "backup_execution_state", database_url)
 
     def run_lock(self, *, timeout_seconds: float | None = None) -> _DatabaseLease:
         return _DatabaseLease(
-            self,
+            self.engine,
             "backup_execution:run",
             lease_seconds=300,
             timeout_seconds=timeout_seconds,
@@ -299,7 +295,7 @@ class RetentionCleanupRepository(_JsonStateRepository):
 
     def run_lock(self, *, timeout_seconds: float | None = None) -> _DatabaseLease:
         return _DatabaseLease(
-            self,
+            self.engine,
             "retention_cleanup:run",
             lease_seconds=300,
             timeout_seconds=timeout_seconds,
@@ -307,7 +303,7 @@ class RetentionCleanupRepository(_JsonStateRepository):
 
     def scheduler_leader_lock(self, *, timeout_seconds: float = 0) -> _DatabaseLease:
         return _DatabaseLease(
-            self,
+            self.engine,
             "retention_cleanup:scheduler_leader",
             lease_seconds=5,
             timeout_seconds=timeout_seconds,

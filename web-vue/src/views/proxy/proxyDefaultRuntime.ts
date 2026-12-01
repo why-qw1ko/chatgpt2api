@@ -2,10 +2,9 @@ import { computed, ref, type Ref } from 'vue'
 
 import {
   proxyApi,
-  type ProxyEffectiveReference,
   type ProxyGroup,
   type ProxyReference,
-  type ProxyTestResult,
+  type ProxyTestTone,
   type ProxyView,
 } from '@/api/proxy'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
@@ -15,7 +14,6 @@ import { useToast } from '@/composables/useToast'
 import { errorMessage, prefixedErrorMessage } from '@/lib/errorMessage'
 import {
   proxyGroupOptions as buildProxyGroupOptions,
-  proxyTestToastType,
   toDefaultProxyMode,
   toFallbackProxyMode,
   type DefaultProxyMode,
@@ -32,13 +30,14 @@ type ProxyDefaultRuntimeOptions = {
 
 export const DEFAULT_TEST_KEY = '__default__'
 
-const EMPTY_EFFECTIVE_DEFAULT: ProxyEffectiveReference = {
-  source: 'direct',
-  label: '直连',
-  configured: false,
-  available: true,
-  has_proxy: false,
-  group_id: '',
+export const FALLBACK_TEST_KEY = '__fallback__'
+
+type EgressSlot = 'default' | 'fallback'
+type EgressTestDisplay = {
+  key: string
+  label: string
+  tone: ProxyTestTone
+  detail: string
 }
 
 function firstSelectValue(value: string | string[]) {
@@ -62,7 +61,7 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
   const selectedFallbackProxyGroupId = ref('')
   const fallbackCustomProxyInput = ref('')
   const currentView = ref<ProxyView | null>(null)
-  const defaultTestResult = ref<ProxyTestResult | null>(null)
+  const testResults = ref<Record<EgressSlot, EgressTestDisplay | null>>({ default: null, fallback: null })
 
   const proxyDataQuery = usePageQuery({
     runtime: options.runtime,
@@ -79,15 +78,32 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
     buildProxyGroupOptions(options.groups.value, selectedFallbackProxyGroupId.value)
   ))
 
-  const effectiveDefault = computed(() => (
-    currentView.value?.effective_default || EMPTY_EFFECTIVE_DEFAULT
-  ))
+  function testKey(reference: ProxyReference | null) {
+    const key = referenceKey(reference)
+    if (reference?.mode !== 'group') return key
+    const group = options.groups.value.find(item => item.id === reference.group_id)
+    return JSON.stringify([key, group?.enabled, group?.nodes.map(node => [node.id, node.url, node.enabled])])
+  }
 
-  const canTestDefaultProxy = computed(() => {
-    if (defaultProxyMode.value === 'group') return Boolean(selectedDefaultProxyGroupId.value)
-    if (defaultProxyMode.value === 'custom') return Boolean(defaultCustomProxyInput.value.trim())
-    return false
-  })
+  function canTest(reference: ProxyReference | null) {
+    if (reference?.mode === 'direct') return true
+    if (reference?.mode === 'custom') return !!reference.url && !reference.url.startsWith('profile:')
+    return !!reference?.group_id
+  }
+
+  const egressCards = computed(() => (['default', 'fallback'] as const).map((slot) => {
+    const reference = slot === 'default' ? defaultProxyReference() : fallbackProxyReference()
+    const savedReference = slot === 'default' ? currentView.value?.default_reference : currentView.value?.fallback_reference
+    const result = testResults.value[slot]
+    return {
+      slot,
+      label: slot === 'default' ? '默认出口' : '备用出口',
+      effective: slot === 'default' ? currentView.value?.effective_default : currentView.value?.effective_fallback,
+      draft: currentView.value !== null && referenceKey(reference) !== referenceKey(savedReference ?? null),
+      canTest: canTest(reference),
+      result: result?.key === testKey(reference) ? result : null,
+    }
+  }))
 
   const isDefaultProxyDirty = computed(() => {
     const view = currentView.value
@@ -123,7 +139,6 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
     defaultProxyMode.value = reference.mode
     selectedDefaultProxyGroupId.value = reference.mode === 'group' ? reference.group_id : ''
     defaultCustomProxyInput.value = reference.mode === 'custom' ? reference.url : ''
-    defaultTestResult.value = null
   }
 
   function syncFallbackProxyControls(reference: ProxyReference | null) {
@@ -134,7 +149,6 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
 
   function setDefaultProxyMode(mode: string | string[]) {
     defaultProxyMode.value = toDefaultProxyMode(mode)
-    defaultTestResult.value = null
   }
 
   function setFallbackProxyMode(mode: string | string[]) {
@@ -144,7 +158,6 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
   function selectDefaultProxyGroup(groupId: string | string[]) {
     selectedDefaultProxyGroupId.value = String(firstSelectValue(groupId) || '').trim()
     defaultProxyMode.value = 'group'
-    defaultTestResult.value = null
   }
 
   function selectFallbackProxyGroup(groupId: string | string[]) {
@@ -155,7 +168,6 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
   function setDefaultCustomProxyInput(value: string) {
     defaultCustomProxyInput.value = String(value || '').trim()
     defaultProxyMode.value = 'custom'
-    defaultTestResult.value = null
   }
 
   function setFallbackCustomProxyInput(value: string) {
@@ -258,58 +270,39 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
     defaultProxyMode.value = 'direct'
     selectedDefaultProxyGroupId.value = ''
     defaultCustomProxyInput.value = ''
-    defaultTestResult.value = null
   }
 
-  async function testDefaultProxy() {
-    if (defaultProxyMode.value === 'direct') {
-      toast.info('直连模式无需测试出口')
-      return
-    }
-    if (!validateProxySelection(
-      defaultProxyMode.value,
-      selectedDefaultProxyGroupId.value,
-      defaultCustomProxyInput,
-      {
-        missingGroup: '请选择默认出口代理组',
-        missingCustom: '请填写自定义代理 URL',
-      },
-    )) return
+  async function testEgress(slot: EgressSlot) {
+    const reference = slot === 'default' ? defaultProxyReference() : fallbackProxyReference()
+    if (!reference || !canTest(reference) || options.testingKey.value) return
+    const name = slot === 'default' ? '默认出口' : '备用出口'
+    const key = testKey(reference)
     const confirmed = await confirmDialog.ask({
-      title: '确认测试默认出口',
-      message: '即将使用当前默认出口发起外部网络测试请求。请确认当前允许测试该出口连接。',
+      title: `确认测试${name}`,
+      message: '将使用当前表单配置连接 ChatGPT，测试不会保存配置。',
       confirmText: '开始测试',
       cancelText: '取消',
     })
-    if (!confirmed) return
+    if (!confirmed || options.testingKey.value) return
 
-    options.testingKey.value = DEFAULT_TEST_KEY
+    options.testingKey.value = slot === 'default' ? DEFAULT_TEST_KEY : FALLBACK_TEST_KEY
     try {
-      if (defaultProxyMode.value === 'group') {
-        const response = await proxyApi.testGroup({ id: selectedDefaultProxyGroupId.value })
-        const firstResult = response.result || response.results[0]?.result
-        defaultTestResult.value = {
-          ok: response.summary.status === 'success',
-          status: firstResult?.status || 0,
-          latency_ms: response.summary.max_latency_ms,
-          error: response.summary.status === 'success' ? null : response.summary.message,
+      if (reference.mode === 'group') {
+        const { summary } = await proxyApi.testGroup({ id: reference.group_id })
+        testResults.value[slot] = { key, label: summary.label, tone: summary.tone, detail: summary.message }
+      } else {
+        const { result } = reference.mode === 'direct'
+          ? await proxyApi.testDirect()
+          : await proxyApi.test(reference.url)
+        testResults.value[slot] = {
+          key,
+          tone: result.ok ? 'success' : 'danger',
+          label: result.ok ? '收到上游响应' : '连接失败',
+          detail: result.error || `HTTP ${result.status} · ${result.latency_ms}ms`,
         }
-        toast[proxyTestToastType(response.summary.tone)](response.summary.message)
-        return
       }
-      const response = await proxyApi.test(defaultCustomProxyInput.value.trim())
-      defaultTestResult.value = response.result
-      if (response.result.ok) toast.success(`默认出口可用，耗时 ${response.result.latency_ms}ms`)
-      else toast.warning(response.result.error || '默认出口测试失败')
     } catch (error) {
-      const message = errorMessage(error, '默认出口测试失败')
-      defaultTestResult.value = {
-        ok: false,
-        status: 0,
-        latency_ms: 0,
-        error: message,
-      }
-      toast.error(message)
+      testResults.value[slot] = { key, label: '测试失败', tone: 'danger', detail: errorMessage(error) }
     } finally {
       options.testingKey.value = ''
     }
@@ -330,11 +323,9 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
     fallbackProxyMode,
     selectedFallbackProxyGroupId,
     fallbackCustomProxyInput,
-    defaultTestResult,
+    egressCards,
     defaultProxyGroupOptions,
     fallbackProxyGroupOptions,
-    effectiveDefault,
-    canTestDefaultProxy,
     isDefaultProxyDirty,
     setDefaultProxyMode,
     setFallbackProxyMode,
@@ -345,7 +336,7 @@ export function useProxyDefaultRuntime(options: ProxyDefaultRuntimeOptions) {
     loadData,
     saveDefaultProxy,
     setDefaultProxyDirect,
-    testDefaultProxy,
+    testEgress,
     invalidate,
   }
 }

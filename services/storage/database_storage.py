@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import AbstractContextManager
 from typing import Any, Sequence
 
 from sqlalchemy import Column, Integer, String, Text, select, text
@@ -21,6 +22,7 @@ from services.storage.base import (
     StorageRevisionConflictError,
     StorageSnapshot,
 )
+from services.storage.coordination_repository import account_refresh_lease
 from services.storage.mutation import item_key, normalize_items, normalize_mutation
 
 
@@ -152,6 +154,14 @@ class DatabaseStorageBackend(StorageBackend):
             finally:
                 session.close()
         raise RuntimeError(f"{collection} changed repeatedly while loading its snapshot")
+
+    def credential_refresh_lock(self, refresh_fingerprint: str) -> AbstractContextManager[bool]:
+        return account_refresh_lease(self.engine, refresh_fingerprint)
+
+    def load_account_for_refresh(self, access_token: str) -> dict[str, Any] | None:
+        with self.Session() as session:
+            serialized = session.scalar(select(AccountModel.data).where(AccountModel.access_token == access_token))
+            return self._deserialize(serialized) if serialized is not None else None
 
     def load_accounts_snapshot(self) -> StorageSnapshot:
         return self._load_snapshot("accounts")

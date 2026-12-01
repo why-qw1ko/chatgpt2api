@@ -427,8 +427,8 @@ def build_request_detail_core(
         request_detail_field("实际分辨率", resolutions),
         request_detail_field("请求质量", request_meta.get("quality")),
         request_detail_field("返回格式", request_meta.get("response_format")),
-        request_detail_field("请求张数", request_meta.get("n")),
-        request_detail_field("出图张数", len(resolutions) if resolutions else None),
+        request_detail_field("请求张数", _int(summary.get("image_requested_count")) or request_meta.get("n")),
+        request_detail_field("出图张数", _int(summary.get("image_succeeded_count")) or len(resolutions) or None),
         None if hide_account_identity else request_detail_field("账号", summary.get("account_email"), copyable=True),
         request_detail_field(
             "密钥",

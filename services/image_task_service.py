@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import base64
 import os
 import shutil
 import tempfile
@@ -1212,10 +1213,10 @@ class ImageTaskService:
             if not image_urls:
                 raise RuntimeError("图片 URL 解析失败")
 
-            image_items = [
-                {"b64_json": __import__("base64").b64encode(image_data).decode("ascii")}
+            image_items = (
+                {"b64_json": base64.b64encode(image_data).decode("ascii")}
                 for image_data in backend.download_image_bytes(image_urls)
-            ]
+            )
             with self._lock:
                 task = self._tasks.get(key)
                 quality = _clean(task.get("quality"), "auto") if task else "auto"
@@ -1229,7 +1230,7 @@ class ImageTaskService:
                 int(time.time()),
                 requested_size=size,
                 owner_id=task_owner_id,
-                max_results=_image_count(request_payload.get("n")) if quota is not None and quota.capped else None,
+                max_results=_image_count(request_payload.get("n")),
             )
             data = formatted["data"]
             if quota is not None:

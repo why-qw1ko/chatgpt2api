@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, Sequence
 
@@ -76,6 +77,16 @@ class StorageMutationResult:
 
 class StorageBackend(ABC):
     """Storage seam for account and auth-key collections."""
+
+    def credential_refresh_lock(self, refresh_fingerprint: str) -> AbstractContextManager[bool]:
+        """Optional cross-process lease. True requires a fresh credential snapshot."""
+        return nullcontext(False)
+
+    def load_account_for_refresh(self, access_token: str) -> dict[str, Any] | None:
+        return next(
+            (item for item in self.load_accounts() if item.get("access_token") == access_token),
+            None,
+        )
 
     @abstractmethod
     def load_accounts_snapshot(self) -> StorageSnapshot:

@@ -44,6 +44,7 @@ export interface Account {
   refresh_token_label: string
   refresh_token_tone: AccountPresentationTone
   can_refresh_access_token: boolean
+  can_reauthorize?: boolean
   credential_availability: AccountCredentialAvailability
   credential_availability_label: string
   credential_availability_tone: AccountPresentationTone
@@ -122,12 +123,19 @@ export interface AccountTestResult {
   error_message: string
 }
 
+export interface AccountQuotaOverview {
+  counts: Record<'available' | 'unlimited' | 'exhausted' | 'unknown', number>
+  known_remaining: number
+  next_reset_at: number | null
+}
+
 export interface AccountsResponse {
   accounts: Account[]
   total: number
   all_total?: number
   page?: number
   page_size?: number
+  quota_overview?: AccountQuotaOverview
 }
 
 export interface AccountGroup {
@@ -301,6 +309,7 @@ type AccountImportCleanupResponse = {
 }
 type BackendAccountsResponse = {
   items?: Account[]
+  quota_overview?: AccountQuotaOverview
   total?: number
   all_total?: number
   page?: number
@@ -407,6 +416,7 @@ function mapAccountsResponse(response: BackendAccountsResponse): AccountsRespons
     all_total: Number.isFinite(Number(response.all_total)) ? Number(response.all_total) : undefined,
     page: Number.isFinite(Number(response.page)) ? Number(response.page) : undefined,
     page_size: Number.isFinite(Number(response.page_size)) ? Number(response.page_size) : undefined,
+    quota_overview: response.quota_overview,
   }
 }
 
