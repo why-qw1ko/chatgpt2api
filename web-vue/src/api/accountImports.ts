@@ -6,7 +6,10 @@ import type {
   AccountOperationTone,
 } from './accounts'
 
+export type OAuthLoginMethod = 'codex' | 'platform'
+
 export interface OAuthLoginStartResponse {
+  method?: OAuthLoginMethod
   session_id: string
   authorize_url: string
   expires_in: string
@@ -107,7 +110,12 @@ export interface Sub2APIImportGroupBinding {
 }
 
 export const accountImportsApi = {
-  startOAuthLogin: (payload: { email_hint: string; account_id?: string; replace_session_id?: string }) =>
+  startOAuthLogin: (payload: {
+    email_hint: string
+    method: OAuthLoginMethod
+    account_id?: string
+    replace_session_id?: string
+  }) =>
     apiClient.post<typeof payload, OAuthLoginStartResponse>('/api/accounts/oauth/start', payload),
 
   finishOAuthLogin: (

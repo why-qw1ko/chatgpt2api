@@ -43,11 +43,13 @@ sequenceDiagram
 sources finish through `RemoteAccountImportJob.finish`; source adapters do not
 implement a second save lifecycle. The UI owns polling and presentation only.
 
-OAuth import uses the existing admin-only start and finish routes.
-`OAuthLoginService` creates a short-lived Codex PKCE session and validates the
-browser callback before exchanging its code. The browser can copy the loopback
-URL even when the callback page is unreachable. `AccountService` persists the
-Codex Upstream Account and selects the refresh client from known token claims,
+OAuth import uses the existing admin-only start and finish routes. The start
+route accepts a Codex or Platform method, defaulting to Codex.
+`OAuthLoginService` binds the selected client, PKCE verifier, and redirect
+address to the session and validates the callback before exchange. Codex uses
+the loopback callback and form exchange. Platform uses the Platform web
+callback and JSON exchange. `AccountService` stores the corresponding Codex or
+Web Upstream Account and selects the refresh client from known token claims,
 with the Platform client as the fallback for legacy credentials. Targeted Codex
 reauthorization binds the session to the existing management ID and credential
 generation. It compares the upstream user and workspace before applying the

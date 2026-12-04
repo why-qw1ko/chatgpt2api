@@ -384,7 +384,7 @@ export function useAccountsPage() {
   })
   pageRuntime.onDeactivate(() => {
     stopRemoteImportTracking()
-    if (showImportModal.value && importMode.value === 'oauth_login') void closeImportModal()
+    if (showImportModal.value && accountImport.oauthMethod.value) void closeImportModal()
   })
   pageRuntime.onHide(stopRemoteImportTracking)
   const setViewMode = pageLifecycle.setViewMode
@@ -432,6 +432,7 @@ export function useAccountsPage() {
     importMode,
     importModeOptions,
     importTargetGroupValue,
+    oauthMethod: accountImport.oauthMethod,
     oauthEmailHint,
     oauthCallbackText,
     oauthSessionId,

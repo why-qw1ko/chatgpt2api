@@ -1,4 +1,4 @@
-"""Codex OAuth authorization and manual callback handling for the console."""
+"""Browser OAuth authorization and manual callback handling for the console."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import secrets
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -17,11 +18,15 @@ from services.openai_oauth import (
     CODEX_CLIENT_ID,
     CODEX_REDIRECT_URI,
     CODEX_REFRESH_SCOPE,
+    PLATFORM_CLIENT_ID,
+    PLATFORM_REDIRECT_URI,
+    PLATFORM_TOKEN_URL,
     TOKEN_URL,
+    OAuthLoginMethod,
     oauth_error_fields,
     token_client_id,
 )
-from services.proxy_service import proxy_settings
+from services.proxy_service import ProxyReferenceUnavailableError, proxy_settings
 from utils.pkce import generate_pkce
 
 
@@ -29,11 +34,46 @@ class OAuthLoginError(Exception):
     """A safe, actionable message for the OAuth import form."""
 
 
+@dataclass(frozen=True)
+class _OAuthClient:
+    label: str
+    client_id: str
+    authorize_url: str
+    token_url: str
+    redirect_uri: str
+    source_type: str
+    json_exchange: bool = False
+
+
+_CLIENTS: dict[OAuthLoginMethod, _OAuthClient] = {
+    "codex": _OAuthClient(
+        label="Codex",
+        client_id=CODEX_CLIENT_ID,
+        authorize_url=f"{AUTH_BASE}/oauth/authorize",
+        token_url=TOKEN_URL,
+        redirect_uri=CODEX_REDIRECT_URI,
+        source_type="codex",
+    ),
+    "platform": _OAuthClient(
+        label="Platform",
+        client_id=PLATFORM_CLIENT_ID,
+        authorize_url=f"{AUTH_BASE}/api/accounts/authorize",
+        token_url=PLATFORM_TOKEN_URL,
+        redirect_uri=PLATFORM_REDIRECT_URI,
+        source_type="web",
+        json_exchange=True,
+    ),
+}
+_CALLBACK_URIS = frozenset(client.redirect_uri for client in _CLIENTS.values())
+_PLATFORM_AUTH0_CLIENT = "eyJuYW1lIjoiYXV0aDAtc3BhLWpzIiwidmVyc2lvbiI6IjEuMjEuMCJ9"
+
+
 @dataclass
 class _OAuthSession:
     verifier: str
     state: str
     expires_at: float
+    client: _OAuthClient
     account_key: tuple[str, str] | None = None
     exchanging: bool = False
 
@@ -59,24 +99,44 @@ class OAuthLoginService:
         self,
         email_hint: str = "",
         *,
+        method: OAuthLoginMethod = "codex",
         account_key: tuple[str, str] | None = None,
         replace_session_id: str = "",
     ) -> dict[str, str]:
+        client = _CLIENTS.get(method)
+        if client is None:
+            raise OAuthLoginError("未知的 OAuth 授权方式")
+        if account_key is not None and method != "codex":
+            raise OAuthLoginError("重新授权已有 Codex 账号时请选择 Codex 授权")
+
         verifier, challenge = generate_pkce()
         session_id = secrets.token_urlsafe(24)
         state = f"{session_id}.{secrets.token_urlsafe(24)}"
         params = {
-            "client_id": CODEX_CLIENT_ID,
+            "client_id": client.client_id,
             "response_type": "code",
-            "redirect_uri": CODEX_REDIRECT_URI,
+            "redirect_uri": client.redirect_uri,
             "scope": f"{CODEX_REFRESH_SCOPE} offline_access",
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
-            "prompt": "login",
-            "id_token_add_organizations": "true",
-            "codex_cli_simplified_flow": "true",
         }
+        if method == "platform":
+            params.update({
+                "issuer": AUTH_BASE,
+                "audience": "https://api.openai.com/v1",
+                "device_id": str(uuid.uuid4()),
+                "response_mode": "query",
+                "nonce": secrets.token_urlsafe(32),
+                "screen_hint": "login_or_signup",
+                "auth0Client": _PLATFORM_AUTH0_CLIENT,
+            })
+        else:
+            params.update({
+                "prompt": "login",
+                "id_token_add_organizations": "true",
+                "codex_cli_simplified_flow": "true",
+            })
         if email_hint := email_hint.strip():
             params["login_hint"] = email_hint
 
@@ -99,14 +159,15 @@ class OAuthLoginService:
                     raise OAuthLoginError("OAuth 导入请求过多，请稍后重试")
                 del self._sessions[oldest]
             self._sessions[session_id] = _OAuthSession(
-                verifier, state, now + self._SESSION_TTL_SECONDS, account_key,
+                verifier, state, now + self._SESSION_TTL_SECONDS, client, account_key,
             )
 
         return {
             "session_id": session_id,
-            "authorize_url": f"{AUTH_BASE}/oauth/authorize?{urlencode(params)}",
+            "method": method,
+            "authorize_url": f"{client.authorize_url}?{urlencode(params)}",
             "expires_in": str(self._SESSION_TTL_SECONDS),
-            "redirect_uri_prefix": CODEX_REDIRECT_URI,
+            "redirect_uri_prefix": client.redirect_uri,
         }
 
     def cancel(self, session_id: str) -> bool:
@@ -120,39 +181,43 @@ class OAuthLoginService:
             return True
 
     @staticmethod
-    def _parse_callback(value: str) -> tuple[str, str, str]:
+    def _parse_callback(value: str) -> tuple[str, str, str, str]:
         raw = value.strip()
         if not raw or len(raw) > 8192 or any(char.isspace() or ord(char) < 32 for char in raw):
             raise OAuthLoginError("请输入有效的完整回调地址或授权码")
 
-        if "://" not in raw:
-            if not raw.isascii() or raw.startswith(("?", "#", "code=")):
-                raise OAuthLoginError("请粘贴完整回调地址，或只粘贴授权码")
-            return raw, "", ""
-
+        redirect_uri = ""
         try:
-            callback = urlsplit(raw)
-            expected = urlsplit(CODEX_REDIRECT_URI)
-            if (callback.scheme, callback.netloc, callback.path) != (
-                expected.scheme, expected.netloc, expected.path
-            ) or callback.fragment:
-                raise OAuthLoginError("请粘贴浏览器跳转到的 localhost OAuth 回调地址")
-            fields = parse_qs(callback.query, keep_blank_values=True, max_num_fields=24)
+            if "://" in raw:
+                callback = urlsplit(raw)
+                redirect_uri = f"{callback.scheme}://{callback.netloc}{callback.path}"
+                if redirect_uri not in _CALLBACK_URIS or callback.fragment:
+                    raise OAuthLoginError("请粘贴本次授权返回的完整回调地址")
+                query = callback.query
+            elif raw.startswith(("?", "code=", "state=")):
+                query = raw.removeprefix("?")
+            else:
+                if not raw.isascii() or raw.startswith("#"):
+                    raise OAuthLoginError("请粘贴完整回调地址，或只粘贴授权码")
+                return raw, "", "", ""
+            fields = parse_qs(query, keep_blank_values=True, max_num_fields=24)
         except ValueError:
             raise OAuthLoginError("OAuth 回调地址格式无效") from None
 
         states = fields.get("state", [])
-        if len(states) != 1 or not states[0] or not states[0].isascii():
+        if (redirect_uri or states) and (len(states) != 1 or not states[0] or not states[0].isascii()):
             raise OAuthLoginError("OAuth 回调缺少有效的 state，请复制完整地址")
-        state = states[0]
+        state = states[0] if states else ""
         codes = fields.get("code", [])
         errors = fields.get("error", [])
-        if errors and not codes:
+        if errors and not codes and state:
             error = "已取消 OpenAI 授权" if errors == ["access_denied"] else "OpenAI 未完成授权"
-            return "", state, error
-        if errors or len(codes) != 1 or not codes[0].strip():
+            return "", state, redirect_uri, error
+        if errors or len(codes) != 1 or not codes[0] or not codes[0].isascii() or any(
+            char.isspace() or not char.isprintable() for char in codes[0]
+        ):
             raise OAuthLoginError("OAuth 回调必须包含一个有效的授权码")
-        return codes[0], state, ""
+        return codes[0], state, redirect_uri, ""
 
     def finish(
         self,
@@ -163,7 +228,7 @@ class OAuthLoginService:
         account_key: tuple[str, str] | None = None,
         proxy_account: dict | None = None,
     ) -> dict[str, str]:
-        code, state, callback_error = self._parse_callback(callback)
+        code, state, redirect_uri, callback_error = self._parse_callback(callback)
         session_id = session_id.strip()
         if state:
             state_session_id = state.partition(".")[0]
@@ -179,11 +244,13 @@ class OAuthLoginService:
             session = self._sessions.get(session_id)
             if session is None or session.expires_at <= now:
                 raise OAuthLoginError("OAuth 会话已过期或已使用，请重新生成授权链接")
+            if redirect_uri and redirect_uri != session.client.redirect_uri:
+                raise OAuthLoginError(f"当前会话使用 {session.client.label} 授权，请回填该入口生成的回调地址")
             if state and not secrets.compare_digest(state, session.state):
                 raise OAuthLoginError("回调与当前授权链接不匹配，请使用对应页面的回调地址")
             if session.account_key != account_key:
                 raise OAuthLoginError("授权目标或原凭据已变更，请重新生成授权链接")
-            if account_key is not None and not state:
+            if account_key is not None and not redirect_uri:
                 raise OAuthLoginError("重新授权需要包含 state 的完整回调地址")
             if session.exchanging:
                 raise OAuthLoginError("该 OAuth 回调正在处理，请等待结果")
@@ -194,7 +261,7 @@ class OAuthLoginService:
 
         try:
             payload = self._exchange_code(
-                code, session.verifier, group_id, proxy_account=proxy_account,
+                code, session.verifier, group_id, client=session.client, proxy_account=proxy_account,
             )
         except BaseException:
             with self._lock:
@@ -206,30 +273,42 @@ class OAuthLoginService:
 
     @classmethod
     def _exchange_code(
-        cls, code: str, verifier: str, group_id: str | None, *, proxy_account: dict | None = None,
+        cls,
+        code: str,
+        verifier: str,
+        group_id: str | None,
+        *,
+        client: _OAuthClient,
+        proxy_account: dict | None = None,
     ) -> dict[str, str]:
         if proxy_account is None and group_id:
             proxy_account = {"group_id": group_id}
-        kwargs = proxy_settings.build_session_kwargs(
-            account=proxy_account,
-            curl_options={CurlOpt.TIMEOUT_MS: cls._TOKEN_TIMEOUT_SECONDS * 1000},
-        )
+        params = {
+            "client_id": client.client_id,
+            "code_verifier": verifier,
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": client.redirect_uri,
+        }
+        headers = {"Accept": "application/json"}
+        if client.json_exchange:
+            headers["auth0-client"] = _PLATFORM_AUTH0_CLIENT
+            request_body = {"json": params}
+        else:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            request_body = {"data": params}
+
         try:
+            kwargs = proxy_settings.build_session_kwargs(
+                account=proxy_account,
+                curl_options={CurlOpt.TIMEOUT_MS: cls._TOKEN_TIMEOUT_SECONDS * 1000},
+            )
             with requests.Session(**kwargs) as session:
                 with session.stream(
                     "POST",
-                    TOKEN_URL,
-                    headers={
-                        "Accept": "application/json",
-                        "Content-Type": "application/x-www-form-urlencoded",
-                    },
-                    data={
-                        "client_id": CODEX_CLIENT_ID,
-                        "code_verifier": verifier,
-                        "grant_type": "authorization_code",
-                        "code": code,
-                        "redirect_uri": CODEX_REDIRECT_URI,
-                    },
+                    client.token_url,
+                    headers=headers,
+                    **request_body,
                     timeout=cls._TOKEN_TIMEOUT_SECONDS,
                     verify=True,
                     allow_redirects=False,
@@ -240,6 +319,8 @@ class OAuthLoginService:
                         if len(body) + len(chunk) > cls._MAX_TOKEN_RESPONSE_BYTES:
                             raise OAuthLoginError("OpenAI OAuth 响应超出大小限制")
                         body.extend(chunk)
+        except ProxyReferenceUnavailableError:
+            raise OAuthLoginError("当前账号组的代理不可用，请检查代理设置后重试") from None
         except requests.RequestsError:
             raise OAuthLoginError("无法连接 OpenAI 授权服务，请检查服务端网络和代理后重试") from None
 
@@ -250,11 +331,16 @@ class OAuthLoginService:
 
         if status != 200:
             error_code, _ = oauth_error_fields(data)
+            error_code = error_code.casefold()
             if error_code == "invalid_grant":
-                raise OAuthLoginError("授权码无效、已过期或已使用，请重新生成授权链接")
+                raise OAuthLoginError(
+                    f"{client.label} 授权码无效、已过期或已使用。请从当前入口重新授权并粘贴完整回调地址"
+                )
+            if error_code in {"invalid_client", "unauthorized_client"}:
+                raise OAuthLoginError(f"OpenAI 拒绝当前 {client.label} OAuth 客户端（HTTP {status}）")
             if status == 429 or status >= 500:
                 raise OAuthLoginError(f"OpenAI 授权服务暂时不可用（HTTP {status}），请稍后重试")
-            raise OAuthLoginError(f"OpenAI 拒绝兑换授权码（HTTP {status}）")
+            raise OAuthLoginError(f"OpenAI 拒绝兑换 {client.label} 授权码（HTTP {status}）")
 
         if not isinstance(data, dict):
             raise OAuthLoginError("OpenAI 返回了无效的 OAuth 响应")
@@ -264,8 +350,9 @@ class OAuthLoginService:
         }
         if not tokens["access_token"] or not tokens["refresh_token"]:
             raise OAuthLoginError("OpenAI 未返回完整的访问和刷新凭据，请重新授权")
-        if token_client_id(tokens["access_token"], tokens["id_token"]) != CODEX_CLIENT_ID:
-            raise OAuthLoginError("无法确认凭据属于 Codex OAuth 客户端，请重新授权")
+        issued_client = token_client_id(tokens["access_token"], tokens["id_token"]) or PLATFORM_CLIENT_ID
+        if issued_client != client.client_id:
+            raise OAuthLoginError(f"返回的凭据与 {client.label} OAuth 客户端不匹配，请重新授权")
 
         # Claims are metadata for the account pool. They never grant console access.
         identity = decode_access_token_payload(tokens["id_token"])
@@ -278,7 +365,7 @@ class OAuthLoginService:
         }
         return {
             **tokens,
-            "source_type": "codex",
+            "source_type": client.source_type,
             **{key: value.strip() for key, value in metadata.items() if isinstance(value, str) and value.strip()},
         }
 

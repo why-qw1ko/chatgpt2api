@@ -1,8 +1,9 @@
-import { nextTick, onScopeDispose, ref } from 'vue'
+import { computed, nextTick, onScopeDispose, ref } from 'vue'
 
 import { accountsApi, type Account, type AccountImportPayload, type AccountSourceType } from '@/api/accounts'
 import {
   accountImportsApi,
+  type OAuthLoginMethod,
   type RemoteAccountImportStarted,
 } from '@/api/accountImports'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
@@ -19,7 +20,8 @@ export {
 } from './remoteAccountImportTrackingRuntime'
 
 export const ACCOUNT_IMPORT_MODE_CATALOG = [
-  { label: 'OAuth 登录已有账号', value: 'oauth_login' },
+  { label: 'Codex 授权', value: 'oauth_login' },
+  { label: 'Platform 网页授权', value: 'oauth_platform' },
   { label: '导入完整备份文件', value: 'backup_json' },
   { label: '导入 Access Token', value: 'access_token' },
   { label: '导入 Session JSON', value: 'session_json' },
@@ -150,6 +152,11 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   const importBusy = ref(false)
   const showImportModal = ref(false)
   const importMode = ref<AccountImportMode>('access_token')
+  const oauthMethod = computed<OAuthLoginMethod | null>(() => {
+    if (importMode.value === 'oauth_login') return 'codex'
+    if (importMode.value === 'oauth_platform') return 'platform'
+    return null
+  })
   const importTargetGroupValue = ref('__preserve__')
   const oauthEmailHint = ref('')
   const oauthCallbackText = ref('')
@@ -504,15 +511,20 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
   }
 
   async function startOAuthLogin() {
-    if (importBusy.value) return
+    const method = oauthMethod.value
+    if (importBusy.value || !method) return
     importBusy.value = true
     oauthError.value = ''
     try {
       const result = await accountImportsApi.startOAuthLogin({
+        method,
         email_hint: oauthEmailHint.value,
         ...(oauthTarget.value ? { account_id: oauthTarget.value.id } : {}),
         ...(oauthSessionId.value ? { replace_session_id: oauthSessionId.value } : {}),
       })
+      if ((method === 'platform' || result.method) && result.method !== method) {
+        throw new Error('当前服务返回了其他授权方式，请更新服务端后重试')
+      }
       const seconds = Number(result.expires_in)
       if (!result.session_id || !result.authorize_url || !Number.isFinite(seconds) || seconds <= 0) {
         throw new Error('后端没有返回完整的 OAuth 授权会话')
@@ -734,6 +746,7 @@ export function useAccountImportRuntime(options: AccountImportRuntimeOptions) {
     importMode,
     importModeOptions,
     importTargetGroupValue,
+    oauthMethod,
     oauthEmailHint,
     oauthCallbackText,
     oauthSessionId,

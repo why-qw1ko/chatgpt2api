@@ -56,6 +56,7 @@ from services.cpa_service import cpa_config, cpa_import_service, list_remote_fil
 from services.image_quota_service import image_quota_service
 from services.log_service import LoggedCall
 from services.oauth_login_service import OAuthLoginError, oauth_login_service
+from services.openai_oauth import OAuthLoginMethod
 from services.proxy_management_service import project_proxy_assignment, proxy_management_service
 from services.sub2api_service import (
     list_remote_accounts as sub2api_list_remote_accounts,
@@ -213,6 +214,7 @@ class Sub2APIImportRequest(BaseModel):
 class OAuthLoginStartRequest(BaseModel):
     """起始 OAuth 桥。email_hint 可选，仅用于让 OpenAI 登录页预填邮箱。"""
     email_hint: str = Field(default="", max_length=320)
+    method: OAuthLoginMethod = "codex"
     account_id: str = Field(default="", max_length=128)
     replace_session_id: str = Field(default="", max_length=128)
 
@@ -2213,6 +2215,7 @@ def create_router() -> APIRouter:
             return await run_in_threadpool(
                 oauth_login_service.start,
                 body.email_hint if account is None else _clean_text(account.get("email")),
+                method=body.method,
                 account_key=account_service.oauth_account_key(account) if account else None,
                 replace_session_id=body.replace_session_id,
             )

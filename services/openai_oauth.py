@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from services.account_credentials import decode_access_token_payload
 
 
 AUTH_BASE = "https://auth.openai.com"
 TOKEN_URL = f"{AUTH_BASE}/oauth/token"
+PLATFORM_TOKEN_URL = f"{AUTH_BASE}/api/accounts/oauth/token"
+PLATFORM_REDIRECT_URI = "https://platform.openai.com/auth/callback"
 PLATFORM_CLIENT_ID = "app_2SKx67EdpoN0G6j64rFvigXD"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
 CODEX_REFRESH_SCOPE = "openid profile email"
+
+OAuthLoginMethod = Literal["codex", "platform"]
 
 _KNOWN_CLIENTS = (PLATFORM_CLIENT_ID, CODEX_CLIENT_ID)
 

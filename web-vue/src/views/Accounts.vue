@@ -638,7 +638,7 @@
               </div>
 
               <div class="min-w-0 p-4" :class="{ 'min-h-[clamp(26rem,55vh,42rem)]': !oauthTarget }">
-                <div v-if="importMode === 'oauth_login'" class="space-y-4">
+                <div v-if="oauthMethod" class="space-y-4">
                   <div v-if="oauthTarget" class="flex min-w-0 flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/20 p-4">
                     <div class="min-w-0">
                       <p class="text-xs text-muted-foreground">目标账号</p>
@@ -648,8 +648,10 @@
                   </div>
                   <ImportModePanel
                     v-else
-                    title="OAuth 登录已有账号"
-                    description="在浏览器登录 ChatGPT 并授权，将账号导入为 Codex 来源。"
+                    :title="oauthMethod === 'platform' ? 'Platform 网页授权' : 'Codex 授权'"
+                    :description="oauthMethod === 'platform'
+                      ? '使用旧版 Platform 网页授权，将账号导入为 Web 来源。'
+                      : '在浏览器完成 Codex 授权，将账号导入为 Codex 来源。'"
                   />
                   <div v-if="oauthSuccess" class="rounded-xl bg-[hsl(var(--tone-success-bg))] p-4 text-sm text-tone-success" role="status">
                     授权已更新。分组、代理和使用记录仍保留在原账号中。
@@ -675,6 +677,7 @@
                         </span>
                       </div>
                       <p v-if="oauthTarget" class="text-xs text-muted-foreground">请登录同一个 ChatGPT 账号，并选择原来的工作区。</p>
+                      <p v-if="oauthMethod === 'codex'" class="text-xs text-muted-foreground">如需验证码，请在 OpenAI 授权页填写。</p>
                       <div class="flex flex-wrap gap-2">
                         <Button v-if="oauthAuthorizeUrl" size="sm" variant="primary" :disabled="importBusy || !oauthSeconds" @click="openOAuthAuthorizeUrl">
                           打开授权页面
@@ -689,8 +692,13 @@
                     </div>
 
                     <SurfaceBox v-if="oauthAuthorizeUrl" tone="muted" density="compact" wrap>
-                      登录后复制地址栏里的完整地址。回调页即使无法打开，也可以用地址完成授权。
-                      <span v-if="oauthRedirectUriPrefix" class="break-all">{{ oauthRedirectUriPrefix }}</span>
+                      <span v-if="oauthMethod === 'platform'">
+                        请从本入口打开授权页，复制跳转后包含 code 和 state 的完整地址。
+                      </span>
+                      <span v-else>
+                        登录后复制地址栏里的完整地址。回调页即使无法打开，也可以用地址完成授权。
+                      </span>
+                      <span v-if="oauthRedirectUriPrefix" class="block break-all">{{ oauthRedirectUriPrefix }}</span>
                     </SurfaceBox>
 
                     <label class="block text-xs">
@@ -699,7 +707,10 @@
                         v-model.trim="oauthCallbackText"
                         rows="3"
                         class="ui-textarea-sm font-mono"
-                        placeholder="粘贴包含 code 和 state 的完整地址"
+                        autocomplete="off"
+                        spellcheck="false"
+                        maxlength="8192"
+                        placeholder="粘贴本次授权返回的完整回调地址"
                         :disabled="importBusy || !oauthSessionId || !oauthSeconds"
                       ></textarea>
                     </label>
@@ -938,6 +949,7 @@ const {
   importMode,
   importModeOptions,
   importTargetGroupValue,
+  oauthMethod,
   oauthEmailHint,
   oauthCallbackText,
   oauthSessionId,
